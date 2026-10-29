@@ -1,0 +1,661 @@
+#include "compositor/compositor.h"
+#include <cerrno>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
+#include <algorithm>
+#include <charconv>
+#include <cstring>
+#include <utf8proc.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#include "actor/movement.h"
+#include "document/appearance.h"
+#include "view/graph_menu_view.h"
+#include "view/menu_view.h"
+
+namespace rogue
+{
+    namespace
+    {
+        [[nodiscard]] inline char32_t sanitizeTerminalCodepoint(const char32_t cp) noexcept
+        {
+            // Replace C0 controls (0x00..0x1F), DEL (0x7F), C1 controls (0x80..0x9F), surrogates, & out-of-range
+            if (cp < 0x20U || (cp >= 0x7FU && cp <= 0x9FU) ||
+                (cp >= 0xD800U && cp <= 0xDFFFU) || cp > 0x10FFFFU)
+            {
+                return 0xFFFDU;
+            }
+
+            if (cp < 0x7FU)
+            {
+                return cp; // Printable ASCII 0x20..0x7E
+            }
+
+            // Replace Unicode noncharacters (U+FDD0..U+FDEF and U+*FFFE / U+*FFFF)
+            if ((cp >= 0xFDD0U && cp <= 0xFDEFU) || (cp & 0xFFFEU) == 0xFFFEU)
+            {
+                return 0xFFFDU;
+            }
+
+            const auto cat{ utf8proc_category(static_cast<utf8proc_int32_t>(cp)) };
+            switch (cat)
+            {
+                case UTF8PROC_CATEGORY_CC: // Control
+                case UTF8PROC_CATEGORY_CF: // Format (ZWSP, soft hyphen, BiDi overrides, BOM, tags)
+                case UTF8PROC_CATEGORY_CS: // Surrogate
+                case UTF8PROC_CATEGORY_CN: // Unassigned
+                case UTF8PROC_CATEGORY_MN: // Nonspacing combining mark (0-width)
+                case UTF8PROC_CATEGORY_MC: // Spacing combining mark
+                case UTF8PROC_CATEGORY_ME: // Enclosing mark
+                case UTF8PROC_CATEGORY_ZL: // Line separator (U+2028)
+                case UTF8PROC_CATEGORY_ZP: // Paragraph separator (U+2029)
+                    return 0xFFFDU;
+                default:
+                    break;
+            }
+
+            if (utf8proc_charwidth(static_cast<utf8proc_int32_t>(cp)) <= 0)
+            {
+                return 0xFFFDU;
+            }
+
+            return cp;
+        }
+
+        [[nodiscard]] inline size_t encodeUtf8(char32_t codepoint, char out[4]) noexcept
+        {
+            if ((codepoint >= 0xD800U && codepoint <= 0xDFFFU) || codepoint > 0x10FFFFU)
+            {
+                codepoint = 0xFFFDU;
+            }
+
+            if (codepoint <= 0x7FU)
+            {
+                out[0] = static_cast<char>(codepoint);
+                return 1ULL;
+            }
+            if (codepoint <= 0x7FFU)
+            {
+                out[0] = static_cast<char>(0xC0U | ((codepoint >> 6U) & 0x1FU));
+                out[1] = static_cast<char>(0x80U | (codepoint & 0x3FU));
+                return 2ULL;
+            }
+            if (codepoint <= 0xFFFFU)
+            {
+                out[0] = static_cast<char>(0xE0U | ((codepoint >> 12U) & 0x0FU));
+                out[1] = static_cast<char>(0x80U | ((codepoint >> 6U) & 0x3FU));
+                out[2] = static_cast<char>(0x80U | (codepoint & 0x3FU));
+                return 3ULL;
+            }
+
+            out[0] = static_cast<char>(0xF0U | ((codepoint >> 18U) & 0x07U));
+            out[1] = static_cast<char>(0x80U | ((codepoint >> 12U) & 0x3FU));
+            out[2] = static_cast<char>(0x80U | ((codepoint >> 6U) & 0x3FU));
+            out[3] = static_cast<char>(0x80U | (codepoint & 0x3FU));
+            return 4ULL;
+        }
+
+        inline void writeToTerminalFd(const int32_t fd, const char* data, const size_t size) noexcept
+        {
+            if (size == 0ULL) return;
+#ifdef _WIN32
+            if (fd == STDOUT_FILENO)
+            {
+                HANDLE hOut{ GetStdHandle(STD_OUTPUT_HANDLE) };
+                if (hOut != INVALID_HANDLE_VALUE && hOut != nullptr)
+                {
+                    size_t totalWritten{ 0ULL };
+                    while (totalWritten < size)
+                    {
+                        const size_t remaining{ size - totalWritten };
+                        const DWORD chunk{ static_cast<DWORD>(remaining > 32768ULL ? 32768ULL : remaining) };
+                        DWORD written{ 0 };
+                        if (!WriteFile(hOut, data + totalWritten, chunk, &written, nullptr) || written == 0)
+                        {
+                            break;
+                        }
+                        totalWritten += static_cast<size_t>(written);
+                    }
+                    return;
+                }
+            }
+            _write(fd, data, static_cast<unsigned int>(size));
+#else
+            size_t totalWritten{ 0ULL };
+            while (totalWritten < size)
+            {
+                const ssize_t n{ ::write(fd, data + totalWritten, size - totalWritten) };
+                if (n < 0)
+                {
+                    if (errno == EINTR || errno == EAGAIN) continue;
+                    break;
+                }
+                if (n == 0) break;
+                totalWritten += static_cast<size_t>(n);
+            }
+#endif
+        }
+
+        void applyActiveCursorColor(
+            const Workspace& workspace,
+            const Mode mode,
+            ViewBuffer& physicalBack,
+            const uint32_t screenCols,
+            const uint32_t screenRows) noexcept
+        {
+            const Window& win{ workspace.getActiveWindow() };
+            if (win.m_width <= win.m_gutterWidth || win.m_height <= 1U ||
+                screenCols == 0U || screenRows == 0U)
+            {
+                return;
+            }
+
+            const Buffer& doc{ win.getDocument() };
+            const size_t clampedCursor{ std::min(win.m_cursorIndex, doc.m_data.logicalSize()) };
+
+            const uint32_t visualRow{ win.getCursorVisualRow(clampedCursor) };
+            if (visualRow < win.m_scrollOffset) return;
+
+            const uint32_t displayRow{ visualRow - win.m_scrollOffset };
+            const uint32_t textHeight{ win.getTextHeight() };
+            if (displayRow >= textHeight) return;
+
+            const uint32_t winRow{ 1U + displayRow }; // Row 0 is the window header
+            const uint32_t visualCol{ getCursorVisualColumn(doc, clampedCursor) };
+            const uint32_t usableWidth{ win.getTextWidth() };
+            if (usableWidth == 0U) return;
+
+            const uint32_t winCol{ win.m_gutterWidth + std::min(visualCol, usableWidth - 1U) };
+            const uint32_t screenRow{ win.m_y + winRow };
+            const uint32_t screenCol{ win.m_x + winCol };
+            if (screenRow >= screenRows || screenCol >= screenCols) return;
+
+            const uint32_t idx{ (screenRow * screenCols) + screenCol };
+            if (idx < physicalBack.m_background.size() && idx < physicalBack.m_foreground.size())
+            {
+                uint32_t cursorBg{ ACCENT_YELLOW };
+                if (mode == Mode::Insert) cursorBg = ACCENT_GREEN;
+                else if (mode == Mode::MultiCursor) cursorBg = FOREGROUND;
+
+                physicalBack.m_background[idx] = cursorBg;
+                physicalBack.m_foreground[idx] = BACKGROUND;
+            }
+        }
+    } // namespace
+
+    Compositor::Compositor(const int32_t outputFd, const std::string_view initialDirectory)
+        : m_outputFd(outputFd)
+    {
+        Workspace& ws{ *m_workspaces.emplace_back(std::make_unique<Workspace>(initialDirectory)) };
+        ws.attachUser(&m_user);
+        m_activeWorkspaceIndex = 0ULL;
+    }
+
+    Workspace& Compositor::addWorkspace(const std::string_view workingDirectory)
+    {
+        Workspace& ws{ *m_workspaces.emplace_back(std::make_unique<Workspace>(workingDirectory)) };
+        return ws;
+    }
+
+bool Compositor::setActiveWorkspace(const size_t index) noexcept
+    {
+        if (index >= m_workspaces.size()) return false;
+        if (index == m_activeWorkspaceIndex) return true;
+
+        Window& prevWin{ m_workspaces[m_activeWorkspaceIndex]->getActiveWindow() };
+        if (m_user.m_mode == Mode::MultiCursor)
+        {
+            prevWin.m_isMultiCursorMode = false;
+            prevWin.snapToFirstCursor();
+            m_user.m_mode = Mode::Normal;
+        }
+        else if (m_user.m_mode == Mode::Visual)
+        {
+            prevWin.exitVisualMode();
+            m_user.m_mode = Mode::Normal;
+        }
+
+        m_workspaces[m_activeWorkspaceIndex]->attachUser(nullptr);
+        m_activeWorkspaceIndex = index;
+        m_workspaces[m_activeWorkspaceIndex]->attachUser(&m_user);
+        return true;
+    }
+
+    bool Compositor::removeWorkspace(const size_t index)
+    {
+        if (m_workspaces.size() <= 1ULL || index >= m_workspaces.size()) return false;
+
+        Workspace* prevActive{ m_workspaces[m_activeWorkspaceIndex].get() };
+        if (index == m_activeWorkspaceIndex &&
+            (m_user.m_mode == Mode::MultiCursor || m_user.m_mode == Mode::Visual))
+        {
+            m_user.m_mode = Mode::Normal;
+        }
+
+        m_workspaces.erase(m_workspaces.begin() + static_cast<std::ptrdiff_t>(index));
+        if (m_activeWorkspaceIndex >= m_workspaces.size())
+        {
+            m_activeWorkspaceIndex = m_workspaces.size() - 1ULL;
+        }
+
+        Workspace* nextActive{ m_workspaces[m_activeWorkspaceIndex].get() };
+        if (prevActive != nextActive)
+        {
+            for (const auto& wsPtr : m_workspaces)
+            {
+                if (wsPtr.get() == prevActive)
+                {
+                    Window& prevWin{ prevActive->getActiveWindow() };
+                    if (m_user.m_mode == Mode::MultiCursor)
+                    {
+                        prevWin.m_isMultiCursorMode = false;
+                        prevWin.snapToFirstCursor();
+                        m_user.m_mode = Mode::Normal;
+                    }
+                    else if (m_user.m_mode == Mode::Visual)
+                    {
+                        prevWin.exitVisualMode();
+                        m_user.m_mode = Mode::Normal;
+                    }
+                    prevActive->attachUser(nullptr);
+                    break;
+                }
+            }
+        }
+        nextActive->attachUser(&m_user);
+        return true;
+    }
+
+    Agent& Compositor::addAgent(const std::string_view name)
+    {
+        Agent& agent{ m_agents.emplace_back() };
+        agent.m_id = static_cast<uint32_t>(m_agents.size());
+        agent.m_name = std::string(name);
+        return agent;
+    }
+
+    void Compositor::clear(const uint32_t backgroundColor)
+    {
+        m_physicalBack.clear(backgroundColor);
+    }
+
+    void Compositor::compositeAndPresent()
+    {
+        if (m_rows == 0U || m_columns == 0U || m_workspaces.empty()) return;
+
+        const Workspace& activeWorkspace{ getActiveWorkspace() };
+
+        std::vector<const Window*> renderList;
+        activeWorkspace.getWindowsSortedByZ(renderList);
+
+        bool separatorsRendered{ false };
+
+        for (const Window* window : renderList)
+        {
+            if (window->m_width == 0U || window->m_height == 0U) continue;
+
+            if (!separatorsRendered && window->m_depth > 0U)
+            {
+                activeWorkspace.renderSeparators(m_physicalBack, m_columns, m_rows);
+                separatorsRendered = true;
+            }
+
+            for (uint32_t row{ 0U }; row < window->m_height; ++row)
+            {
+                const uint32_t absoluteRow{ window->m_y + row };
+                if (absoluteRow >= m_rows) break;
+
+                for (uint32_t column{ 0U }; column < window->m_width; ++column)
+                {
+                    const uint32_t absoluteColumn{ window->m_x + column };
+                    if (absoluteColumn >= m_columns) break;
+
+                    const uint32_t localIndex{ window->getLocalIndex(row, column) };
+                    if (localIndex >= window->m_back.m_codepoints.size()) continue;
+
+                    const uint32_t physIndex{ getPhysicalIndex(absoluteRow, absoluteColumn) };
+
+                    m_physicalBack.m_codepoints[physIndex] = window->m_back.m_codepoints[localIndex];
+                    m_physicalBack.m_foreground[physIndex] = window->m_back.m_foreground[localIndex];
+                    m_physicalBack.m_background[physIndex] = window->m_back.m_background[localIndex];
+
+                    const uint64_t lWord{ localIndex >> 6ULL };
+                    const uint64_t lBit{ 1ULL << (localIndex & 63U) };
+                    const uint64_t pWord{ physIndex >> 6ULL };
+                    const uint64_t pBit{ 1ULL << (physIndex & 63U) };
+
+                    if (lWord < window->m_back.m_bold.size() && (window->m_back.m_bold[lWord] & lBit))
+                    {
+                        m_physicalBack.m_bold[pWord] |= pBit;
+                    }
+                    else
+                    {
+                        m_physicalBack.m_bold[pWord] &= ~pBit;
+                    }
+
+                    if (lWord < window->m_back.m_italic.size() && (window->m_back.m_italic[lWord] & lBit))
+                    {
+                        m_physicalBack.m_italic[pWord] |= pBit;
+                    }
+                    else
+                    {
+                        m_physicalBack.m_italic[pWord] &= ~pBit;
+                    }
+
+                    if (lWord < window->m_back.m_underline.size() && (window->m_back.m_underline[lWord] & lBit))
+                    {
+                        m_physicalBack.m_underline[pWord] |= pBit;
+                    }
+                    else
+                    {
+                        m_physicalBack.m_underline[pWord] &= ~pBit;
+                    }
+                }
+            }
+        }
+
+        if (!separatorsRendered)
+        {
+            activeWorkspace.renderSeparators(m_physicalBack, m_columns, m_rows);
+        }
+
+        if (!m_graphMenuOpen && !m_activeMenu.isActive() && m_activeMenu.m_model.m_title.empty())
+        {
+            applyActiveCursorColor(activeWorkspace, m_user.m_mode, m_physicalBack, m_columns, m_rows);
+        }
+
+        // Render modal popup (dedicated DAG graph menu or standard menu) over all windows and split borders
+        if (m_graphMenuOpen)
+        {
+            renderGraphMenu(m_graphMenu, m_physicalBack, m_columns, m_rows);
+        }
+        else if (m_activeMenu.isActive() || !m_activeMenu.m_model.m_title.empty())
+        {
+            renderMenu(m_activeMenu.m_model, m_physicalBack, m_columns, m_rows);
+        }
+
+        flushToTerminal();
+    }
+
+    void Compositor::resize(const uint32_t newRows, const uint32_t newColumns)
+    {
+        if (m_rows == newRows && m_columns == newColumns) return;
+
+        m_rows = newRows;
+        m_columns = newColumns;
+
+        const uint32_t totalCells{ m_rows * m_columns };
+        m_physicalFront.resize(totalCells);
+        m_physicalBack.resize(totalCells);
+
+        std::fill(m_physicalFront.m_codepoints.begin(), m_physicalFront.m_codepoints.end(), 0xFFFFFFFFU);
+        std::fill(m_physicalFront.m_foreground.begin(), m_physicalFront.m_foreground.end(), 0xFFFFFFFFU);
+        std::fill(m_physicalFront.m_background.begin(), m_physicalFront.m_background.end(), 0xFFFFFFFFU);
+        std::fill(m_physicalFront.m_bold.begin(), m_physicalFront.m_bold.end(), 0ULL);
+        std::fill(m_physicalFront.m_italic.begin(), m_physicalFront.m_italic.end(), 0ULL);
+        std::fill(m_physicalFront.m_underline.begin(), m_physicalFront.m_underline.end(), 0ULL);
+
+        // Worst-case cell with explicit CUP + SGR style resets + 24-bit FG/BG + 4-byte UTF-8 is 67 bytes
+        const size_t maxFrameBytes{ 512ULL + static_cast<size_t>(totalCells) * 96ULL };
+        m_renderBuffer.assign(maxFrameBytes, ' ');
+    }
+
+    void Compositor::flushToTerminal()
+    {
+        if (m_rows == 0U || m_columns == 0U || m_renderBuffer.empty()) return;
+
+        char* out{ m_renderBuffer.data() };
+
+        auto writeBytes = [&out](const char* source, const size_t length)
+        {
+            std::memcpy(out, source, length);
+            out += length;
+        };
+
+        auto appendUint = [&out](const uint32_t value)
+        {
+            out = std::to_chars(out, out + 16, value).ptr;
+        };
+
+        constexpr char syncStart[]{ "\033[?2026h\033[?7l\033[0m" };
+        writeBytes(syncStart, sizeof(syncStart) - 1U);
+
+        // Force explicit 24-bit FG/BG emission after \033[0m so cleared cells never inherit terminal defaults
+        uint32_t activeForeground{ 0xFFFFFFFFU };
+        uint32_t activeBackground{ 0xFFFFFFFFU };
+        bool activeBold{ false };
+        bool activeItalic{ false };
+        bool activeUnderline{ false };
+
+        int32_t cursorRow{ -1 };
+        int32_t cursorCol{ -1 };
+
+        const uint64_t totalCells{ static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(m_columns) };
+        constexpr char32_t kWideTrailSentinel{ 0xFFFFFFFEU };
+
+        auto isWideLeadInBack = [&](const uint64_t cellIdx) noexcept -> bool
+        {
+            const uint32_t col{ static_cast<uint32_t>(cellIdx % m_columns) };
+            if ((col + 1U) >= m_columns || (cellIdx + 1ULL) >= totalCells) return false;
+
+            const char32_t leadCp{ sanitizeTerminalCodepoint(m_physicalBack.m_codepoints[cellIdx]) };
+            if (leadCp < 0x80U) return false;
+
+            return utf8proc_charwidth(static_cast<utf8proc_int32_t>(leadCp)) == 2 &&
+                   m_physicalBack.m_codepoints[cellIdx + 1ULL] == U' ';
+        };
+
+        auto renderCell = [&](const uint32_t index, const uint32_t row, const uint32_t column)
+        {
+            if (column > 0U && isWideLeadInBack(static_cast<uint64_t>(index) - 1ULL))
+            {
+                // Trailing half of a 2-column glyph: do not overwrite with ' ', and mark sentinel
+                // in m_physicalFront so this cell redraws cleanly once the wide glyph disappears.
+                m_physicalFront.m_codepoints[index] = kWideTrailSentinel;
+                m_physicalFront.m_foreground[index] = m_physicalBack.m_foreground[index];
+                m_physicalFront.m_background[index] = m_physicalBack.m_background[index];
+                return;
+            }
+
+            if (cursorRow != static_cast<int32_t>(row) || cursorCol != static_cast<int32_t>(column))
+            {
+                *out++ = '\033'; *out++ = '[';
+                appendUint(row + 1U); *out++ = ';';
+                appendUint(column + 1U); *out++ = 'H';
+                cursorRow = static_cast<int32_t>(row);
+                cursorCol = static_cast<int32_t>(column);
+            }
+
+            const uint64_t wordIndex{ index >> 6ULL };
+            const uint64_t bitMask{ 1ULL << (index & 63U) };
+
+            const bool bBold{ (m_physicalBack.m_bold[wordIndex] & bitMask) != 0ULL };
+            if (bBold != activeBold)
+            {
+                if (bBold) writeBytes("\033[1m", 4);
+                else writeBytes("\033[22m", 5);
+                activeBold = bBold;
+            }
+
+            const bool bItalic{ (m_physicalBack.m_italic[wordIndex] & bitMask) != 0ULL };
+            if (bItalic != activeItalic)
+            {
+                if (bItalic) writeBytes("\033[3m", 4);
+                else writeBytes("\033[23m", 5);
+                activeItalic = bItalic;
+            }
+
+            const bool bUnderline{ (m_physicalBack.m_underline[wordIndex] & bitMask) != 0ULL };
+            if (bUnderline != activeUnderline)
+            {
+                if (bUnderline) writeBytes("\033[4m", 4);
+                else writeBytes("\033[24m", 5);
+                activeUnderline = bUnderline;
+            }
+
+            const uint32_t foreground{ m_physicalBack.m_foreground[index] };
+            if (foreground != activeForeground)
+            {
+                writeBytes("\033[38;2;", 7);
+                appendUint((foreground >> 16U) & 0xFFU); *out++ = ';';
+                appendUint((foreground >> 8U) & 0xFFU); *out++ = ';';
+                appendUint(foreground & 0xFFU); *out++ = 'm';
+                activeForeground = foreground;
+            }
+
+            const uint32_t background{ m_physicalBack.m_background[index] };
+            if (background != activeBackground)
+            {
+                writeBytes("\033[48;2;", 7);
+                appendUint((background >> 16U) & 0xFFU); *out++ = ';';
+                appendUint((background >> 8U) & 0xFFU); *out++ = ';';
+                appendUint(background & 0xFFU); *out++ = 'm';
+                activeBackground = background;
+            }
+
+            const char32_t rawCp{ m_physicalBack.m_codepoints[index] };
+            const char32_t safeCp{ sanitizeTerminalCodepoint(rawCp) };
+            char utf8Buf[4];
+            const size_t length{ encodeUtf8(safeCp, utf8Buf) };
+            writeBytes(utf8Buf, length);
+
+            if (safeCp >= 0x80U)
+            {
+                cursorRow = -1;
+                cursorCol = -1;
+                if (isWideLeadInBack(index))
+                {
+                    m_physicalFront.m_codepoints[index + 1U] = kWideTrailSentinel;
+                }
+            }
+            else
+            {
+                cursorCol += 1;
+                if (cursorCol >= static_cast<int32_t>(m_columns))
+                {
+                    cursorRow = -1;
+                    cursorCol = -1;
+                }
+            }
+
+            m_physicalFront.m_codepoints[index] = rawCp;
+            m_physicalFront.m_foreground[index] = foreground;
+            m_physicalFront.m_background[index] = background;
+        };
+
+        uint64_t index{ 0ULL };
+
+#if defined(__AVX2__)
+        while (index + 8ULL <= totalCells)
+        {
+            const __m256i bCp{ _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&m_physicalBack.m_codepoints[index])) };
+            const __m256i fCp{ _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&m_physicalFront.m_codepoints[index])) };
+            const __m256i diffCp{ _mm256_xor_si256(bCp, fCp) };
+
+            const __m256i bForeground{ _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&m_physicalBack.m_foreground[index])) };
+            const __m256i fForeground{ _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&m_physicalFront.m_foreground[index])) };
+            const __m256i diffForeground{ _mm256_xor_si256(bForeground, fForeground) };
+
+            const __m256i bBackground{ _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&m_physicalBack.m_background[index])) };
+            const __m256i fBackground{ _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&m_physicalFront.m_background[index])) };
+            const __m256i diffBackground{ _mm256_xor_si256(bBackground, fBackground) };
+
+            const __m256i diffAll{ _mm256_or_si256(_mm256_or_si256(diffCp, diffForeground), diffBackground) };
+
+            const uint64_t wordIndex{ index >> 6ULL };
+            const uint32_t bitOffset{ static_cast<uint32_t>(index & 63ULL) };
+
+            uint64_t styleDiff{
+                (m_physicalBack.m_bold[wordIndex] ^ m_physicalFront.m_bold[wordIndex]) |
+                (m_physicalBack.m_italic[wordIndex] ^ m_physicalFront.m_italic[wordIndex]) |
+                (m_physicalBack.m_underline[wordIndex] ^ m_physicalFront.m_underline[wordIndex])
+            };
+
+            uint64_t mask8{ styleDiff >> bitOffset };
+            if (bitOffset > 56U && (wordIndex + 1ULL < m_physicalBack.m_bold.size()))
+            {
+                const uint64_t nextStyleDiff{
+                    (m_physicalBack.m_bold[wordIndex + 1ULL] ^ m_physicalFront.m_bold[wordIndex + 1ULL]) |
+                    (m_physicalBack.m_italic[wordIndex + 1ULL] ^ m_physicalFront.m_italic[wordIndex + 1ULL]) |
+                    (m_physicalBack.m_underline[wordIndex + 1ULL] ^ m_physicalFront.m_underline[wordIndex + 1ULL])
+                };
+                mask8 |= (nextStyleDiff << (64U - bitOffset));
+            }
+            mask8 &= 0xFFULL;
+
+            if (_mm256_testz_si256(diffAll, diffAll) && mask8 == 0ULL)
+            {
+                index += 8ULL;
+                continue;
+            }
+
+            for (uint64_t offset{ 0ULL }; offset < 8ULL; ++offset)
+            {
+                const uint64_t currentIndex{ index + offset };
+                const uint64_t currentWord{ currentIndex >> 6ULL };
+                const uint64_t currentBit{ 1ULL << (currentIndex & 63ULL) };
+
+                const bool changed = (m_physicalBack.m_codepoints[currentIndex] != m_physicalFront.m_codepoints[currentIndex])
+                    || (m_physicalBack.m_foreground[currentIndex] != m_physicalFront.m_foreground[currentIndex])
+                    || (m_physicalBack.m_background[currentIndex] != m_physicalFront.m_background[currentIndex])
+                    || ((m_physicalBack.m_bold[currentWord] & currentBit) != (m_physicalFront.m_bold[currentWord] & currentBit))
+                    || ((m_physicalBack.m_italic[currentWord] & currentBit) != (m_physicalFront.m_italic[currentWord] & currentBit))
+                    || ((m_physicalBack.m_underline[currentWord] & currentBit) != (m_physicalFront.m_underline[currentWord] & currentBit));
+
+                if (changed)
+                {
+                    renderCell(
+                        static_cast<uint32_t>(currentIndex),
+                        static_cast<uint32_t>(currentIndex / m_columns),
+                        static_cast<uint32_t>(currentIndex % m_columns));
+                }
+            }
+
+            index += 8ULL;
+        }
+#endif
+
+        while (index < totalCells)
+        {
+            const uint64_t currentWord{ index >> 6ULL };
+            const uint64_t currentBit{ 1ULL << (index & 63ULL) };
+
+            const bool changed = (m_physicalBack.m_codepoints[index] != m_physicalFront.m_codepoints[index])
+                || (m_physicalBack.m_foreground[index] != m_physicalFront.m_foreground[index])
+                || (m_physicalBack.m_background[index] != m_physicalFront.m_background[index])
+                || ((m_physicalBack.m_bold[currentWord] & currentBit) != (m_physicalFront.m_bold[currentWord] & currentBit))
+                || ((m_physicalBack.m_italic[currentWord] & currentBit) != (m_physicalFront.m_italic[currentWord] & currentBit))
+                || ((m_physicalBack.m_underline[currentWord] & currentBit) != (m_physicalFront.m_underline[currentWord] & currentBit));
+
+            if (changed)
+            {
+                renderCell(
+                    static_cast<uint32_t>(index),
+                    static_cast<uint32_t>(index / m_columns),
+                    static_cast<uint32_t>(index % m_columns));
+            }
+            ++index;
+        }
+
+        std::copy(m_physicalBack.m_bold.begin(), m_physicalBack.m_bold.end(), m_physicalFront.m_bold.begin());
+        std::copy(m_physicalBack.m_italic.begin(), m_physicalBack.m_italic.end(), m_physicalFront.m_italic.begin());
+        std::copy(m_physicalBack.m_underline.begin(), m_physicalBack.m_underline.end(), m_physicalFront.m_underline.begin());
+
+        constexpr char syncEnd[]{ "\033[1;1H\033[?7h\033[?2026l" };
+        writeBytes(syncEnd, sizeof(syncEnd) - 1U);
+
+        writeToTerminalFd(m_outputFd, m_renderBuffer.data(), static_cast<size_t>(out - m_renderBuffer.data()));
+    }
+}

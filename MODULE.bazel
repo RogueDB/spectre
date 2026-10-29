@@ -1,0 +1,136 @@
+module(
+    name = "rogue_spectre",
+    version = "1.0.0",
+)
+
+bazel_dep(name = "platforms", version = "0.0.11")
+
+# C++ Setup
+bazel_dep(name = "rules_cc", version = "0.2.25")
+bazel_dep(name = "rules_foreign_cc", version = "0.17.0")
+
+bazel_dep(name = "googletest", version = "1.18.0")
+bazel_dep(name = "grpc", version = "1.84.0")
+bazel_dep(name = "protobuf", version = "35.1")
+
+git_repository = use_repo_rule("@bazel_tools//tools/build_defs/repo:git.bzl", "git_repository")
+
+# --- utf8proc ---
+git_repository(
+    name = "utf8proc",
+    remote = "https://github.com/JuliaStrings/utf8proc.git",
+    tag = "v2.12.0",
+    build_file = "//third_party:utf8proc.BUILD",
+)
+
+# --- Tree-sitter Runtime Core ---
+git_repository(
+    name = "tree_sitter",
+    remote = "https://github.com/tree-sitter/tree-sitter.git",
+    tag = "v0.27.1",
+    build_file = "//third_party:tree_sitter.BUILD",
+)
+
+# --- Tree-sitter C++ Grammar ---
+git_repository(
+    name = "tree_sitter_cpp",
+    remote = "https://github.com/tree-sitter/tree-sitter-cpp.git",
+    commit = "c009222808634c1014f82438d4883753516a2c24",
+    build_file = "//third_party:tree_sitter_cpp.BUILD",
+)
+
+# --- Tree-sitter Go Grammar ---
+git_repository(
+    name = "tree_sitter_go",
+    remote = "https://github.com/tree-sitter/tree-sitter-go.git",
+    commit = "2346a3ab1bb3857b48b29d779a1ef9799a248cd7",
+    build_file = "//third_party:tree_sitter_go.BUILD",
+)
+
+# --- Tree-sitter JavaScript Grammar ---
+git_repository(
+    name = "tree_sitter_javascript",
+    remote = "https://github.com/tree-sitter/tree-sitter-javascript.git",
+    commit = "58404d8cf191d69f2674a8fd507bd5776f46cb11",
+    build_file = "//third_party:tree_sitter_javascript.BUILD",
+)
+
+# --- Tree-sitter Rust Grammar ---
+git_repository(
+    name = "tree_sitter_rust",
+    remote = "https://github.com/tree-sitter/tree-sitter-rust.git",
+    tag = "v0.24.2",
+    build_file = "//third_party:tree_sitter_rust.BUILD",
+)
+
+# --- Tree-sitter Java Grammar ---
+git_repository(
+    name = "tree_sitter_java",
+    remote = "https://github.com/tree-sitter/tree-sitter-java.git",
+    tag = "v0.23.5",
+    build_file = "//third_party:tree_sitter_java.BUILD",
+)
+
+# --- Tree-sitter C# Grammar ---
+git_repository(
+    name = "tree_sitter_c_sharp",
+    remote = "https://github.com/tree-sitter/tree-sitter-c-sharp.git",
+    tag = "v0.23.5",
+    build_file = "//third_party:tree_sitter_c_sharp.BUILD",
+)
+
+# --- Tree-sitter Python Grammar ---
+git_repository(
+    name = "tree_sitter_python",
+    remote = "https://github.com/tree-sitter/tree-sitter-python.git",
+    tag = "v0.25.0",
+    build_file = "//third_party:tree_sitter_python.BUILD",
+)
+
+# --- Tree-sitter C Grammar ---
+git_repository(
+    name = "tree_sitter_c",
+    remote = "https://github.com/tree-sitter/tree-sitter-c.git",
+    tag = "v0.24.2",
+    build_file = "//third_party:tree_sitter_c.BUILD",
+)
+
+# --- Tree-sitter Protobuf Grammar ---
+git_repository(
+    name = "tree_sitter_proto",
+    remote = "https://github.com/coder3101/tree-sitter-proto.git",
+    commit = "d65a18ce7c2242801f702770114ad08056c7f8c9",
+    build_file = "//third_party:tree_sitter_proto.BUILD",
+)
+
+# --- vllm.cpp (LocalAI inference engine) ---
+git_repository(
+    name = "vllm_cpp",
+    remote = "https://github.com/localai-org/vllm.cpp.git",
+    commit = "7b7a297b7f51081d51eb5fe3b062196e85741d1c",
+    build_file = "//third_party:vllm_cpp.BUILD",
+)
+
+# Fetch rules_rust
+bazel_dep(name = "rules_rust", version = "0.71.0")
+
+# Setup the Rust toolchain
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2021", # match your crate edition
+    extra_target_triples = [
+        "x86_64-pc-windows-gnu",
+    ],
+)
+use_repo(rust, "rust_toolchains")
+register_toolchains("@rust_toolchains//:all")
+
+# Fetch Ripgrep's core crates
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.spec(package = "ignore", version = "0.4.33")
+crate.spec(package = "grep", version = "0.4.1")
+crate.from_specs(name = "rogue_crates")
+use_repo(crate, "rogue_crates")
+
+# Cross-compile Windows on Arch Linux
+register_toolchains("//toolchains:win_x86_64_cc_toolchain")

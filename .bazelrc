@@ -1,0 +1,105 @@
+common --enable_bzlmod
+common --enable_platform_specific_config
+
+# --- Shared Build Settings (All Platforms) ---
+build --symlink_prefix=./distribution/bazel-
+build --incompatible_disallow_empty_glob=False
+build --experimental_ui_max_stdouterr_bytes=10485760
+
+# --- gRPC Build Defines ---
+build --define=grpc_no_binder=true
+build --define=grpc_no_rls=true
+build --define=grpc_no_xds=true
+
+# ==============================================================================
+# LINUX (Default on Linux hosts, or explicit via --config=linux)
+# ==============================================================================
+build:linux --repo_env=CC=clang-23
+
+# C++23 Standard Enforcement
+build:linux --cxxopt=-std=c++23
+build:linux --host_cxxopt=-std=c++23
+build:linux --action_env=BAZEL_CXXOPTS=-std=c++23
+
+# C++ Optimizations & Diagnostics
+build:linux --cxxopt=-O3
+build:linux --cxxopt=-mavx2
+build:linux --cxxopt=-mfma
+build:linux --cxxopt=-Wno-switch
+
+# POSIX / glibc Defines
+build:linux --copt=-D_POSIX_C_SOURCE=200809L
+build:linux --copt=-D_DEFAULT_SOURCE
+build:linux --copt=-D_BSD_SOURCE
+build:linux --copt=-D__NO_STRING_INLINES
+
+# C-Specific Flags (BoringSSL / Tree-sitter / glibc compatibility)
+build:linux --conlyopt=-std=c11
+build:linux --conlyopt=-Wno-incompatible-pointer-types-discards-qualifiers
+build:linux --conlyopt=-Wno-unused-parameter
+build:linux --conlyopt=-Wno-unused-variable
+build:linux --conlyopt=-Wno-unused-but-set-variable
+
+# Linker Flags
+build:linux --linkopt=-ltbb
+build:linux --linkopt=-ljemalloc
+build:linux --linkopt=-fuse-ld=mold
+build:linux --@rules_rust//rust/settings:extra_rustc_flag="-Clink-arg=-fuse-ld=mold"
+
+# ==============================================================================
+# WINDOWS CROSS-COMPILE FROM LINUX (--config=mingw-windows)
+# ==============================================================================
+# Disable host OS auto-config so build:linux flags do not leak into MinGW!
+build:mingw-windows --noenable_platform_specific_config
+build:mingw-windows --repo_env=CC=clang-23
+build:mingw-windows --host_cxxopt=-std=c++23
+build:mingw-windows --platforms=//toolchains:win_x86_64
+build:mingw-windows --cxxopt=-std=c++23
+build:mingw-windows --cxxopt=-O2
+build:mingw-windows --cxxopt=-mavx2
+build:mingw-windows --cxxopt=-mfma
+build:mingw-windows --cxxopt=-Wno-switch
+build:mingw-windows --copt=-DWIN32_LEAN_AND_MEAN
+build:mingw-windows --copt=-DNOMINMAX
+build:mingw-windows --copt=-D_CRT_SECURE_NO_WARNINGS
+build:mingw-windows --conlyopt=-std=c11
+build:mingw-windows --conlyopt=-Wno-unused-parameter
+build:mingw-windows --conlyopt=-Wno-unused-variable
+build:mingw-windows --conlyopt=-Wno-unused-but-set-variable
+
+# Link C++ standard library, winpthreads, and Win32 system libraries statically into spectre.exe
+build:mingw-windows --linkopt=-Wl,-Bstatic
+build:mingw-windows --linkopt=-lstdc++
+build:mingw-windows --linkopt=-lpthread
+build:mingw-windows --linkopt=-Wl,-Bdynamic
+build:mingw-windows --linkopt=-static-libgcc
+build:mingw-windows --linkopt=-luser32
+build:mingw-windows --linkopt=-lws2_32
+build:mingw-windows --linkopt=-lbcrypt
+build:mingw-windows --linkopt=-luserenv
+build:mingw-windows --linkopt=-lntdll
+
+# ==============================================================================
+# NATIVE WINDOWS (MSVC / clang-cl on Windows hosts, or --config=windows)
+# ==============================================================================
+build:windows --cxxopt=/std:c++23
+build:windows --host_cxxopt=/std:c++23
+build:windows --copt=/utf-8
+build:windows --host_copt=/utf-8
+build:windows --cxxopt=/O2
+build:windows --cxxopt=/arch:AVX2
+build:windows --cxxopt=/wd4062
+build:windows --copt=/DWIN32_LEAN_AND_MEAN
+build:windows --copt=/DNOMINMAX
+build:windows --copt=/D_CRT_SECURE_NO_WARNINGS
+build:windows --conlyopt=/std:c11
+build:windows --conlyopt=/wd4100
+build:windows --conlyopt=/wd4101
+build:windows --conlyopt=/wd4189
+
+# ==============================================================================
+# Test Execution Defaults
+# ==============================================================================
+test --test_output=all
+test --test_output=streamed
+test --build_tests_only

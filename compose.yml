@@ -1,0 +1,11 @@
+services:
+  develop:
+    build:
+      dockerfile: dockerfile
+      context: .
+    volumes:
+      - .:/home/dev:rw
+    ports:
+      - 80:80
+    network_mode: "host"
+
