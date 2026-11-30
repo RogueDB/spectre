@@ -12,7 +12,7 @@ Modern editor setups routinely consume hundreds of megabytes—or gigabytes—of
 
 | Metric (Spectre's 1.6 MB C++ Repo) | Neovim + `clangd` | Spectre |
 | :--- | :--- | :--- |
-| **Editor Base RSS** | 110 MB | **67 MB** *(includes live index & undo DAG)* |
+| **Editor Base RSS** | 110 MB | **65 MB** *(includes live index & undo DAG)* |
 | **Language Server Overhead** | 589 MB (`clangd`) | **222 KB** *(in-process AST & symbol engine)* |
 | **Total Memory Footprint** | **~699 MB** | **67 MB** |
 
