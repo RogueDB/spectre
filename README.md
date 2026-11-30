@@ -122,3 +122,9 @@ Spectre uses a deterministic modal and sequential leader-key design where **`Shi
 Spectre is open-source software built around a strict, opinionated core. To preserve its zero-configuration philosophy and minimal footprint:
 * Pull requests that introduce configuration files, plugin APIs, or alternative keymap modes will not be accepted.
 * Contributions that improve Tree-sitter grammar edge cases, UTF-8/grapheme rendering, platform support, additional languages, performance, or explicitly listed roadmap features are welcome.
+
+## License
+
+Use the code how you see fit, but we encourage contributions back to Spectre vs. forks. This ultimately reduces duplicated work across the space of text editors. If you do use Spectre, you do so at your own risk. 
+
+There are ~24k lines of core code at the time of writing, so it is small enough to do your own due diligence if you feel it necessary.
