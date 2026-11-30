@@ -55,9 +55,26 @@ build:mingw-windows --repo_env=CC=clang-23
 build:mingw-windows --host_cxxopt=-std=c++23
 build:mingw-windows --platforms=//toolchains:win_x86_64
 build:mingw-windows --cxxopt=-std=c++23
-build:mingw-windows --cxxopt=-O2
-build:mingw-windows --cxxopt=-mavx2
-build:mingw-windows --cxxopt=-mfma
+
+# Aggressive Optimization + Haswell/AVX2 ISA across BOTH C and C++ TUs
+build:mingw-windows --copt=-O3
+build:mingw-windows --copt=-DNDEBUG
+build:mingw-windows --copt=-mavx2
+build:mingw-windows --copt=-mfma
+build:mingw-windows --copt=-mbmi
+build:mingw-windows --copt=-mbmi2
+build:mingw-windows --copt=-mlzcnt
+build:mingw-windows --copt=-mpopcnt
+build:mingw-windows --copt=-ffunction-sections
+build:mingw-windows --copt=-fdata-sections
+build:mingw-windows --copt=-fno-math-errno
+build:mingw-windows --copt=-fno-trapping-math
+
+# Win64 ABI / winpthreads 16-byte vs AVX2 32-byte stack safety (required at -O3!)
+build:mingw-windows --copt=-mstackrealign
+build:mingw-windows --copt=-Wa,-muse-unaligned-vector-move
+
+# Diagnostics & Win32 Defines
 build:mingw-windows --cxxopt=-Wno-switch
 build:mingw-windows --copt=-DWIN32_LEAN_AND_MEAN
 build:mingw-windows --copt=-DNOMINMAX
@@ -67,7 +84,15 @@ build:mingw-windows --conlyopt=-Wno-unused-parameter
 build:mingw-windows --conlyopt=-Wno-unused-variable
 build:mingw-windows --conlyopt=-Wno-unused-but-set-variable
 
-# Link C++ standard library, winpthreads, and Win32 system libraries statically into spectre.exe
+# Rust Cross-Target Optimization (if Rust crates link into spectre.exe)
+build:mingw-windows --@rules_rust//rust/settings:extra_rustc_flag="-Copt-level=3"
+build:mingw-windows --@rules_rust//rust/settings:extra_rustc_flag="-Ctarget-feature=+avx2,+fma,+bmi1,+bmi2,+lzcnt,+popcnt"
+
+# Linker: 8 MB thread stack, dead-code GC, strip debug symbols, static runtime
+build:mingw-windows --linkopt=-O3
+build:mingw-windows --linkopt=-Wl,--stack,8388608
+build:mingw-windows --linkopt=-Wl,--gc-sections
+build:mingw-windows --linkopt=-Wl,-s
 build:mingw-windows --linkopt=-Wl,-Bstatic
 build:mingw-windows --linkopt=-lstdc++
 build:mingw-windows --linkopt=-lpthread
@@ -86,8 +111,18 @@ build:windows --cxxopt=/std:c++23
 build:windows --host_cxxopt=/std:c++23
 build:windows --copt=/utf-8
 build:windows --host_copt=/utf-8
-build:windows --cxxopt=/O2
-build:windows --cxxopt=/arch:AVX2
+
+# MSVC /O2 + /Ob3 + /Oi + /Ot + /GL is MSVC's equivalent of GCC/Clang -O3 + LTO
+build:windows --copt=/O2
+build:windows --copt=/Ob3
+build:windows --copt=/Oi
+build:windows --copt=/Ot
+build:windows --copt=/GL
+build:windows --copt=/Gw
+build:windows --copt=/Gy
+build:windows --copt=/DNDEBUG
+build:windows --copt=/arch:AVX2
+
 build:windows --cxxopt=/wd4062
 build:windows --copt=/DWIN32_LEAN_AND_MEAN
 build:windows --copt=/DNOMINMAX
@@ -97,9 +132,7 @@ build:windows --conlyopt=/wd4100
 build:windows --conlyopt=/wd4101
 build:windows --conlyopt=/wd4189
 
-# ==============================================================================
-# Test Execution Defaults
-# ==============================================================================
-test --test_output=all
-test --test_output=streamed
-test --build_tests_only
+build:windows --linkopt=/LTCG
+build:windows --linkopt=/OPT:REF
+build:windows --linkopt=/OPT:ICF
+build:windows --linkopt=/STACK:8388608
