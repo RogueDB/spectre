@@ -115,6 +115,20 @@ Spectre uses a deterministic modal and sequential leader-key design where **`Shi
 * **Terminal:** Any terminal emulator supporting the [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) (e.g., Kitty, Ghostty, WezTerm, Foot, Alacritty).
 * **Alternative Terminals:** Windows Powershell and Command Prompt also tested and compatible.
 
+### Executables
+
+We have cross-compiled for Linux and Windows for x86 as a convenience and included in the repo (also for convenience vs. best practice).
+
+Linux (x86): `spectre`
+Windows: `spectre.txt`
+
+For Windows, the easiest way to run is to do the following:
+- Clone the repo or download `spectre.txt` specifically.
+- Navigate to downloads location in Windows Powershell.
+- Run: `cp spectre.txt spectre.exe`
+
+This bypasses Windows check of the file due to being downloaded from the Internet and not being signed with a certificate bought from Microsoft. You are free to build from source. However, we recognize many corporate Windows laptops have strict restrictions and limited access to required dependencies. 
+
 ---
 
 ## Governance & Contributions
@@ -123,8 +137,16 @@ Spectre is open-source software built around a strict, opinionated core. To pres
 * Pull requests that introduce configuration files, plugin APIs, or alternative keymap modes will not be accepted.
 * Contributions that improve Tree-sitter grammar edge cases, UTF-8/grapheme rendering, platform support, additional languages, performance, or explicitly listed roadmap features are welcome.
 
+## OS Support
+
+All development for Rogue LLC (eg. RogueDB and Spectre) is on Arch Linux. We do not test compatibility for other popular distributions such as Ubuntu, Debian, Fedora, Kali, etc.
+
+We have no plans to purchase a license from Microsoft to sign the executable, host on their App store, or otherwise invest into the Microsoft ecosystem. All support will be solely for compatibility, not performance or any Windows quirks.
+
+Apple is not supported because we do not use or own Apple products for testing. 
+
 ## License
 
 Use the code how you see fit, but we encourage contributions back to Spectre vs. forks. This ultimately reduces duplicated work across the space of text editors. If you do use Spectre, you do so at your own risk. 
 
-There are ~24k lines of core code at the time of writing, so it is small enough to do your own due diligence if you feel it necessary.
+There are ~24k lines of core code at the time of writing, so it is small enough to do your own due diligence if you feel it necessary. All dependencies are listed in MODULE.bazel and are primarily tree-sitter language parsers.
