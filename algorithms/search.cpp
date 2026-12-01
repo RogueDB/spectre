@@ -6,7 +6,7 @@ namespace rogue
 {
     std::pair<std::string_view, std::string_view> splitPath(const std::string_view path) noexcept
     {
-        const size_t slashPos = path.rfind('/');
+        const size_t slashPos = path.find_last_of("/\\");
         if (slashPos == std::string_view::npos)
         {
             return { path, std::string_view{} };
@@ -189,10 +189,20 @@ namespace rogue
     {
         std::vector<std::string> validFiles{};
 
-        auto callback = [](const char* path, void* userData) 
+        auto callback = [](const char* path, void* userData)
         {
-            auto* vec = static_cast<std::vector<std::string>*>(userData);
-            vec->emplace_back(path);
+            if (!path) return;
+            std::string normalized{ path };
+            std::replace(normalized.begin(), normalized.end(), '\\', '/');
+            while (normalized.starts_with("./"))
+            {
+                normalized.erase(0ULL, 2ULL);
+            }
+            if (!normalized.empty())
+            {
+                auto* vec = static_cast<std::vector<std::string>*>(userData);
+                vec->push_back(std::move(normalized));
+            }
         };
 
         const std::string effectiveDir = rootDirectory.empty() ? "." : rootDirectory;

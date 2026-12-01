@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <utility>
+#include <utf8proc.h>
 
 #include "document/appearance.h"
 #include "intelligence/symbol_lookup.h"
@@ -433,22 +434,36 @@ namespace rogue
             growUpward = (height > 1U);
         }
 
-        // Place popup beside the cursor on the same row: prefer right of anchorX, flip left of cursor if clamped
+        // Place popup strictly to the right of cursor (`anchorX`), or strictly to the left (`<= anchorX - 1 - finalWidth`)
         uint32_t x{ std::max(anchorX, layoutX) };
-        if (x + clampedWidth > layoutRight)
+        uint32_t finalWidth{ clampedWidth };
+
+        if (x + finalWidth > layoutRight)
         {
-            // Try placing entirely to the left of the cursor (`anchorX - 1 - clampedWidth`) so it never covers the cursor cell
-            if (anchorX > layoutX + clampedWidth)
+            const uint32_t rightSpace{ (layoutRight > x) ? (layoutRight - x) : 0U };
+            // Cursor itself sits at (anchorX - 1); space strictly left of cursor is [layoutX, anchorX - 1)
+            const uint32_t leftSpace{ (anchorX > layoutX + 1U) ? ((anchorX - 1U) - layoutX) : 0U };
+
+            if (leftSpace >= finalWidth)
             {
-                x = anchorX - 1U - clampedWidth;
+                x = (anchorX - 1U) - finalWidth;
+            }
+            else if (rightSpace >= leftSpace && rightSpace > 0U)
+            {
+                finalWidth = rightSpace;
+            }
+            else if (leftSpace > 0U)
+            {
+                finalWidth = leftSpace;
+                x = (anchorX - 1U) - finalWidth;
             }
             else
             {
-                x = (layoutRight > clampedWidth) ? (layoutRight - clampedWidth) : layoutX;
+                x = (layoutRight > finalWidth) ? (layoutRight - finalWidth) : layoutX;
             }
         }
 
-        return PopupRect{ x, y, clampedWidth, height, growUpward };
+        return PopupRect{ x, y, finalWidth, height, growUpward };
     }
 
     void computeCursorLineAndColumn(
@@ -457,23 +472,42 @@ namespace rogue
         uint32_t& outLine,
         uint32_t& outColumn) noexcept
     {
+        constexpr uint32_t kPopupTabStopWidth{ 4U };
         outLine = 0U;
         outColumn = 0U;
 
         const size_t totalBytes{ buffer.m_data.logicalSize() };
         const size_t limit{ std::min(cursorByteOffset, totalBytes) };
 
-        for (size_t i{ 0ULL }; i < limit; ++i)
+        size_t byteOffset{ 0ULL };
+        while (byteOffset < limit)
         {
-            if (buffer.m_data[i] == '\n')
+            size_t nextOffset{ byteOffset };
+            const char32_t cp{ buffer.m_data.codepointAt(byteOffset, &nextOffset) };
+            const size_t step{ (nextOffset > byteOffset) ? nextOffset : (byteOffset + 1ULL) };
+
+            if (cp == U'\n')
             {
                 ++outLine;
                 outColumn = 0U;
             }
-            else
+            else if (cp == U'\t')
             {
-                ++outColumn;
+                outColumn += kPopupTabStopWidth - (outColumn % kPopupTabStopWidth);
             }
+            else if (cp != U'\r')
+            {
+                if (cp < 0x80U)
+                {
+                    outColumn += 1U;
+                }
+                else
+                {
+                    const int32_t w{ utf8proc_charwidth(static_cast<utf8proc_int32_t>(cp)) };
+                    outColumn += (w > 0) ? static_cast<uint32_t>(w) : 1U;
+                }
+            }
+            byteOffset = step;
         }
     }
 

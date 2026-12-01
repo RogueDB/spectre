@@ -121,10 +121,10 @@ namespace rogue
         SearchBuffer,       // Space + s + s or '/'
         FindFile,           // Space + s + f
         FindBuffer,         // Space + s + b
-        FindContentFiles,   // Space + s + c
-        FindContentBuffers, // Space + s + a
-        ReplaceInFiles,     // Space + r + c
-        ReplaceInBuffers,   // Space + r + a
+        FindContentFiles,   // Space + s + a
+        FindContentBuffers, // Space + s + c
+        ReplaceInFiles,     // Space + r + a
+        ReplaceInBuffers,   // Space + r + c
         ReplaceInBuffer,    // Space + r + s
         HistoryMenu,        // Space + u
         ShowSymbolInfo,     // Space + h

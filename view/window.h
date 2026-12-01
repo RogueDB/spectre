@@ -140,6 +140,8 @@ namespace rogue
         }
 
         [[nodiscard]] uint32_t getCursorVisualRow(size_t cursorByteOffset) const;
+        void getCursorVisualPosition(const size_t cursorByteOffset, uint32_t& outVisualRow, uint32_t& outVisualColumn) const;
+
         void snapScrollOffset(size_t cursorByteOffset) noexcept;
         void centerScrollOffset(size_t cursorByteOffset) noexcept;
 

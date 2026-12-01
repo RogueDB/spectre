@@ -616,6 +616,28 @@ namespace rogue
             recordIfRepeatable(user, cmd);
             return true;
         }
+    
+        [[nodiscard]] std::string extractLineLeadingIndent(
+            const Buffer& buf,
+            const size_t cursorOffset,
+            const size_t maxOffset = SIZE_MAX)
+        {
+            const size_t totalBytes{ buf.m_data.logicalSize() };
+            if (totalBytes == 0ULL) return {};
+
+            size_t lineStart{ std::min(cursorOffset, totalBytes) };
+            while (lineStart > 0ULL && buf.m_data[lineStart - 1ULL] != '\n') --lineStart;
+
+            const size_t cap{ std::min(maxOffset, totalBytes) };
+            size_t indentEnd{ lineStart };
+            while (indentEnd < cap)
+            {
+                const char ch{ buf.m_data[indentEnd] };
+                if (ch != ' ' && ch != '\t') break;
+                ++indentEnd;
+            }
+            return extractByteRange(buf, lineStart, indentEnd);
+        }
     } // namespace
 
     void executeOperatorSpanCommand(User& user, Buffer& buf, Window& win, const MultiCommand& cmd, Workspace* ws)
@@ -1126,13 +1148,20 @@ namespace rogue
                 {
                     ws.beginEditCapture(buf, static_cast<uint32_t>(win.m_cursorIndex), { 'A' });
                     const size_t totalBytes{ buf.m_data.logicalSize() };
+                    const std::string indent{ extractLineLeadingIndent(buf, win.m_cursorIndex) };
+
                     size_t pos{ std::min(win.m_cursorIndex, totalBytes) };
                     while (pos < totalBytes && buf.m_data[pos] != '\n') ++pos;
 
+                    std::string toInsert;
+                    toInsert.reserve(1ULL + indent.size());
+                    toInsert.push_back('\n');
+                    toInsert.append(indent);
+
                     win.m_cursorIndex = pos;
                     buf.m_data.moveCursor(pos);
-                    buf.m_data.insert(std::string_view{ "\n", 1ULL });
-                    ++win.m_cursorIndex;
+                    buf.m_data.insert(toInsert);
+                    win.m_cursorIndex += toInsert.size();
                     buf.m_data.moveCursor(win.m_cursorIndex);
                     buf.markModified();
                     finalizeCursorAndScroll(buf, win);
@@ -1147,29 +1176,57 @@ namespace rogue
                     {
                         size_t pos{ std::min(c.m_offset, beforeSize) };
                         while (pos < beforeSize && beforeText[pos] != '\n') ++pos;
-                        c.m_offset = (pos < beforeSize) ? (pos + 1ULL) : pos;
+                        c.m_offset = pos;
                     }
                     deduplicateActiveCursors(win, cursors);
 
-                    std::vector<size_t> origAnchors(cursors.size());
-                    for (size_t i{ 0ULL }; i < cursors.size(); ++i) origAnchors[i] = cursors[i].m_offset;
-
-                    for (size_t idx{ cursors.size() }; idx > 0ULL; --idx)
+                    struct PendingNewLineInsert
                     {
-                        buf.m_data.moveCursor(origAnchors[idx - 1ULL]);
-                        buf.m_data.insert(std::string_view{ "\n", 1ULL });
+                        size_t m_origPos{ 0ULL };
+                        std::string m_payload{};
+                    };
+
+                    std::vector<PendingNewLineInsert> inserts;
+                    inserts.reserve(cursors.size());
+                    for (const ActiveCursorState& c : cursors)
+                    {
+                        size_t lineStart{ c.m_offset };
+                        while (lineStart > 0ULL && beforeText[lineStart - 1ULL] != '\n') --lineStart;
+
+                        size_t indentEnd{ lineStart };
+                        while (indentEnd < c.m_offset &&
+                               (beforeText[indentEnd] == ' ' || beforeText[indentEnd] == '\t'))
+                        {
+                            ++indentEnd;
+                        }
+
+                        std::string payload;
+                        payload.reserve(1ULL + (indentEnd - lineStart));
+                        payload.push_back('\n');
+                        payload.append(beforeText.data() + lineStart, indentEnd - lineStart);
+                        inserts.push_back(PendingNewLineInsert{ c.m_offset, std::move(payload) });
+                    }
+
+                    for (size_t idx{ inserts.size() }; idx > 0ULL; --idx)
+                    {
+                        const PendingNewLineInsert& ins{ inserts[idx - 1ULL] };
+                        buf.m_data.moveCursor(ins.m_origPos);
+                        buf.m_data.insert(ins.m_payload);
                     }
                     buf.markModified();
 
                     std::vector<CursorEditSpan> spans{};
                     spans.reserve(cursors.size());
+                    size_t cumulativeInserted{ 0ULL };
                     for (size_t i{ 0ULL }; i < cursors.size(); ++i)
                     {
-                        const size_t curBegin{ origAnchors[i] + i };
-                        const size_t curEnd{ curBegin + 1ULL };
-                        const bool wasAtEof{ origAnchors[i] == beforeSize && (beforeSize == 0ULL || beforeText.back() != '\n') };
-                        cursors[i].m_offset = wasAtEof ? curEnd : curBegin;
-                        spans.push_back(CursorEditSpan{ origAnchors[i], origAnchors[i], curBegin, curEnd });
+                        const size_t origPos{ inserts[i].m_origPos };
+                        const size_t len{ inserts[i].m_payload.size() };
+                        const size_t curBegin{ origPos + cumulativeInserted };
+                        const size_t curEnd{ curBegin + len };
+                        cursors[i].m_offset = curEnd;
+                        spans.push_back(CursorEditSpan{ origPos, origPos, curBegin, curEnd });
+                        cumulativeInserted += len;
                     }
 
                     ws.beginMultiCursorEditCapture(buf, std::move(beforeText), std::move(spans), { 'A' });
@@ -1182,7 +1239,6 @@ namespace rogue
                 recordIfRepeatable(user, cmd);
                 return true;
             }
-
             case Action::VisualMode:
             case Action::VisualLineMode:
             {
@@ -1353,12 +1409,29 @@ namespace rogue
                     break;
 
                 case Action::InsertNewline:
+                {
                     if (ws && ws->isCompletionPopupActive()) ws->dismissCompletionPopup();
                     ensureInsertCapture();
-                    if (ws) ws->appendEditCommand('\n');
-                    insertChar(buf, win.m_cursorIndex, U'\n');
+
+                    const std::string indent{ extractLineLeadingIndent(buf, win.m_cursorIndex, win.m_cursorIndex) };
+                    std::string toInsert;
+                    toInsert.reserve(1ULL + indent.size());
+                    toInsert.push_back('\n');
+                    toInsert.append(indent);
+
+                    if (ws)
+                    {
+                        for (const char ch : toInsert) ws->appendEditCommand(ch);
+                    }
+
+                    buf.m_data.moveCursor(win.m_cursorIndex);
+                    buf.m_data.insert(toInsert);
+                    win.m_cursorIndex += toInsert.size();
+                    buf.m_data.moveCursor(win.m_cursorIndex);
+                    buf.markModified();
                     finalizeCursorAndScroll(buf, win);
                     break;
+                }
 
                 case Action::InsertBackspace:
                     ensureInsertCapture();
@@ -1403,6 +1476,7 @@ namespace rogue
                         win.clearPerCursorYanks();
                         user.yankSpan(yanked, true);
                     }
+                    if (user.m_mode == Mode::Insert) return;
                     break;
 
                 case Action::PasteAfter:
@@ -1461,14 +1535,12 @@ namespace rogue
         switch (cmd.m_action)
         {
             case Action::InsertChar:
-            case Action::InsertNewline:
             {
                 ensureMultiInsertCapture();
-                const char32_t ch{ (cmd.m_action == Action::InsertNewline) ? U'\n' : cmd.m_targetChar };
-                if (ws)
+                const char32_t ch{ cmd.m_targetChar };
+                if (ws && ch >= 32U && ch < 127U)
                 {
-                    if (cmd.m_action == Action::InsertNewline) ws->appendEditCommand('\n');
-                    else if (ch >= 32U && ch < 127U) ws->appendEditCommand(static_cast<char>(ch));
+                    ws->appendEditCommand(static_cast<char>(ch));
                 }
 
                 for (size_t idx{ cursors.size() }; idx > 0ULL; --idx)
@@ -1482,6 +1554,39 @@ namespace rogue
                     if (ws) ws->notifyMultiCursorInsert(i, sizeAfter - sizeBefore);
                 }
 
+                storeActiveCursors(win, cursors);
+                finalizeCursorAndScroll(buf, win);
+                break;
+            }
+
+            case Action::InsertNewline:
+            {
+                ensureMultiInsertCapture();
+                if (ws) ws->appendEditCommand('\n');
+
+                for (size_t idx{ cursors.size() }; idx > 0ULL; --idx)
+                {
+                    const size_t i{ idx - 1ULL };
+                    syncInsertSpanToCursor(i, cursors[i].m_offset);
+
+                    const std::string indent{ extractLineLeadingIndent(buf, cursors[i].m_offset, cursors[i].m_offset) };
+                    std::string toInsert;
+                    toInsert.reserve(1ULL + indent.size());
+                    toInsert.push_back('\n');
+                    toInsert.append(indent);
+
+                    const size_t sizeBefore{ buf.m_data.logicalSize() };
+                    buf.m_data.moveCursor(cursors[i].m_offset);
+                    buf.m_data.insert(toInsert);
+                    cursors[i].m_offset += toInsert.size();
+                    buf.markModified();
+                    const size_t sizeAfter{ buf.m_data.logicalSize() };
+
+                    shiftLaterCursors(cursors, i, sizeBefore, sizeAfter, cursors[i].m_offset);
+                    if (ws) ws->notifyMultiCursorInsert(i, sizeAfter - sizeBefore);
+                }
+
+                buf.m_data.moveCursor(win.m_cursorIndex);
                 storeActiveCursors(win, cursors);
                 finalizeCursorAndScroll(buf, win);
                 break;
@@ -1582,7 +1687,7 @@ namespace rogue
             }
 
             case Action::YankLine:
-                if (buf.m_data.logicalSize() == 0ULL) break;
+                if (buf.m_data.logicalSize() == 0ULL) return;
                 for (ActiveCursorState& c : cursors)
                 {
                     const std::string yanked{ extractLineSpanAt(buf, c.m_offset, cmd.m_count) };
@@ -1592,6 +1697,7 @@ namespace rogue
                     if (c.m_isPrimary && !yanked.empty()) user.yankSpan(yanked, true);
                 }
                 storeActiveCursors(win, cursors);
+                if (user.m_mode == Mode::Insert) return;
                 break;
 
             case Action::PasteAfter:

@@ -121,6 +121,13 @@ namespace rogue
             }
             return Action::None;
         }
+    
+        [[nodiscard]] constexpr Action mapCtrlCopy(const Mode mode) noexcept
+        {
+            if (mode == Mode::Visual) return Action::VisualYank;
+            if (mode == Mode::Normal || mode == Mode::Insert) return Action::YankLine;
+            return Action::None;
+        }
     }
 
     MultiCommand Input::finalizeCommand(const Action action, const char32_t targetChar) noexcept
@@ -173,6 +180,16 @@ namespace rogue
                 {
                     return finalizeCommand(dirAction, 0);
                 }
+
+                // Ctrl+c (without Shift/Alt) -> Copy selection (Visual) or current line (Normal/Insert)
+                if (isCtrl && !effectiveShift && k.codepoint == 'c')
+                {
+                    const Action copyAction{ mapCtrlCopy(mode) };
+                    if (copyAction != Action::None)
+                    {
+                        return finalizeCommand(copyAction, 0);
+                    }
+                }
             }
 
             switch (k.codepoint)
@@ -182,20 +199,23 @@ namespace rogue
 
                 case 10:
                 case 13: // Enter
-                    return (mode == Mode::Insert) ? finalizeCommand(Action::InsertNewline, 0)
-                                                  : finalizeCommand(Action::Enter, 0);
+                    return (mode == Mode::Insert) 
+						? finalizeCommand(Action::InsertNewline, 0)
+                        : finalizeCommand(Action::Enter, 0);
 
                 case 8:
                 case 127: // Backspace
-                    return (mode == Mode::Insert) ? finalizeCommand(Action::InsertBackspace, 0)
-                                                  : MultiCommand{ Action::None, Operator::None, 1U, 0 };
+                    return (mode == Mode::Insert) 
+						? finalizeCommand(Action::InsertBackspace, 0)
+                        : MultiCommand{ Action::None, Operator::None, 1U, 0 };
 
                 case 57349: // Delete Key (Kitty PUA)
                     return finalizeCommand(Action::InsertDelete, 0);
 
                 case 9: // Tab
-                    return (mode == Mode::Insert) ? finalizeCommand(Action::InsertChar, U'\t')
-                                                  : MultiCommand{ Action::None, Operator::None, 1U, 0 };
+                    return (mode == Mode::Insert) 
+						? finalizeCommand(Action::InsertChar, U'\t')
+                    	: MultiCommand{ Action::None, Operator::None, 1U, 0 };
 
                 default:
                     // Ignore Kitty functional/modifier keys (PUA range 57344..63743)
@@ -290,49 +310,58 @@ namespace rogue
             if (sequence.starts_with("\r\n"))
             {
                 sequence.remove_prefix(2ULL);
-                return (mode == Mode::Insert) ? finalizeCommand(Action::InsertNewline, 0)
-                                              : finalizeCommand(Action::Enter, 0);
+                return (mode == Mode::Insert) 
+                	? finalizeCommand(Action::InsertNewline, 0)
+                    : finalizeCommand(Action::Enter, 0);
             }
             if (sequence.starts_with('\r'))
             {
                 sequence.remove_prefix(1ULL);
-                return (mode == Mode::Insert) ? finalizeCommand(Action::InsertNewline, 0)
-                                              : finalizeCommand(Action::Enter, 0);
+                return (mode == Mode::Insert) 
+                	? finalizeCommand(Action::InsertNewline, 0)
+                    : finalizeCommand(Action::Enter, 0);
             }
             if (sequence.starts_with('\n'))
             {
                 sequence.remove_prefix(1ULL);
                 // In raw mode: '\n' (0x0A) is Ctrl+J in Normal/Menu mode, or newline in Insert mode
-                return (mode == Mode::Insert) ? finalizeCommand(Action::InsertNewline, 0)
-                                              : finalizeCommand(Action::FocusWindowDown, 0);
+                return (mode == Mode::Insert) 
+                	? finalizeCommand(Action::InsertNewline, 0)
+                    : finalizeCommand(Action::FocusWindowDown, 0);
             }
             if (sequence.starts_with('\x1B'))
             {
                 sequence.remove_prefix(1ULL);
                 return finalizeCommand(Action::Escape, 0);
             }
-            if (sequence.starts_with('\x03'))
+            if (sequence.starts_with('\x03')) // Ctrl+C
             {
                 sequence.remove_prefix(1ULL);
-                return finalizeCommand(Action::Quit, 0);
+                const Action copyAction{ mapCtrlCopy(mode) };
+                return (copyAction != Action::None)
+                    ? finalizeCommand(copyAction, 0)
+                    : MultiCommand{ Action::None, Operator::None, 1U, 0 };
             }
             if (sequence.starts_with('\x08')) // Ctrl+H / Backspace
             {
                 sequence.remove_prefix(1ULL);
-                return (mode == Mode::Insert) ? finalizeCommand(Action::InsertBackspace, 0)
-                                              : finalizeCommand(Action::FocusWindowLeft, 0);
+                return (mode == Mode::Insert) 
+                	? finalizeCommand(Action::InsertBackspace, 0)
+                    : finalizeCommand(Action::FocusWindowLeft, 0);
             }
             if (sequence.starts_with('\x0B')) // Ctrl+K
             {
                 sequence.remove_prefix(1ULL);
-                return (mode == Mode::Insert) ? MultiCommand{ Action::None, Operator::None, 1U, 0 }
-                                              : finalizeCommand(Action::FocusWindowUp, 0);
+                return (mode == Mode::Insert) 
+                	? MultiCommand{ Action::None, Operator::None, 1U, 0 }
+                    : finalizeCommand(Action::FocusWindowUp, 0);
             }
             if (sequence.starts_with('\x0C')) // Ctrl+L
             {
                 sequence.remove_prefix(1ULL);
-                return (mode == Mode::Insert) ? MultiCommand{ Action::None, Operator::None, 1U, 0 }
-                                              : finalizeCommand(Action::FocusWindowRight, 0);
+                return (mode == Mode::Insert) 
+                	? MultiCommand{ Action::None, Operator::None, 1U, 0 }
+                    : finalizeCommand(Action::FocusWindowRight, 0);
             }
         }
 
@@ -493,8 +522,8 @@ namespace rogue
                 case 's': return finalizeCommand(Action::SearchBuffer, 0);
                 case 'f': return finalizeCommand(Action::FindFile, 0);
                 case 'b': return finalizeCommand(Action::FindBuffer, 0);
-                case 'c': return finalizeCommand(Action::FindContentFiles, 0);
-                case 'a': return finalizeCommand(Action::FindContentBuffers, 0);
+                case 'a': return finalizeCommand(Action::FindContentFiles, 0);
+                case 'c': return finalizeCommand(Action::FindContentBuffers, 0);
                 default:
                     resetState();
                     return MultiCommand{ Action::None, Operator::None, 1U, 0 };
@@ -506,8 +535,8 @@ namespace rogue
         {
             switch (cp)
             {
-                case 'c': return finalizeCommand(Action::ReplaceInFiles, 0);
-                case 'a': return finalizeCommand(Action::ReplaceInBuffers, 0);
+                case 'a': return finalizeCommand(Action::ReplaceInFiles, 0);
+                case 'c': return finalizeCommand(Action::ReplaceInBuffers, 0);
                 case 's': return finalizeCommand(Action::ReplaceInBuffer, 0);
                 default:
                     resetState();

@@ -823,6 +823,74 @@ namespace rogue
         return byteOffset;
     }
 
+    void Window::getCursorVisualPosition(
+        const size_t cursorByteOffset,
+        uint32_t& outVisualRow,
+        uint32_t& outVisualColumn) const
+    {
+        outVisualRow = 0U;
+        outVisualColumn = 0U;
+        if (!m_document) return;
+
+        const auto& data = m_document->m_data;
+        const size_t totalBytes{ data.logicalSize() };
+        const size_t clampedCursorOffset{ std::min(cursorByteOffset, totalBytes) };
+        const uint32_t usableWidth{ getTextWidth() };
+
+        uint32_t visualRow{ 0U };
+        uint32_t rowWidth{ 0U };
+        size_t byteOffset{ 0ULL };
+
+        while (byteOffset < clampedCursorOffset)
+        {
+            size_t nextOffset{ byteOffset };
+            const char32_t codepoint{ data.codepointAt(byteOffset, &nextOffset) };
+            const size_t step{ (nextOffset > byteOffset) ? nextOffset : (byteOffset + 1ULL) };
+
+            if (codepoint == U'\n')
+            {
+                ++visualRow;
+                rowWidth = 0U;
+                byteOffset = step;
+                continue;
+            }
+
+            if (codepoint == U'\r')
+            {
+                byteOffset = step;
+                continue;
+            }
+
+            const uint32_t displayWidth{ computeGlyphDisplayWidth(codepoint, rowWidth) };
+
+            if (usableWidth > 0U && (rowWidth + displayWidth) > usableWidth)
+            {
+                ++visualRow;
+                rowWidth = 0U;
+            }
+            rowWidth += displayWidth;
+            byteOffset = step;
+        }
+
+        // If the glyph at the cursor itself wraps onto the next visual row, advance to (visualRow + 1, 0)
+        if (usableWidth > 0U && byteOffset < totalBytes)
+        {
+            const char32_t cursorCp{ data.codepointAt(byteOffset, nullptr) };
+            if (cursorCp != U'\n' && cursorCp != U'\r')
+            {
+                const uint32_t cursorWidth{ computeGlyphDisplayWidth(cursorCp, rowWidth) };
+                if (rowWidth + cursorWidth > usableWidth)
+                {
+                    ++visualRow;
+                    rowWidth = 0U;
+                }
+            }
+        }
+
+        outVisualRow = visualRow;
+        outVisualColumn = rowWidth;
+    }
+
     uint32_t Window::getCursorVisualRow(const size_t cursorByteOffset) const
     {
         const auto& data = m_document->m_data;

@@ -1,15 +1,63 @@
 use grep::regex::RegexMatcherBuilder;
 use grep::searcher::{BinaryDetection, SearcherBuilder, Sink, SinkMatch};
-use ignore::WalkBuilder;
+use ignore::{DirEntry, WalkBuilder};
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_void};
 use std::io;
+use std::os::raw::{c_char, c_void};
+use std::path::Path;
 
 // Callback signature for returning just file paths
 type WalkCallback = extern "C" fn(*const c_char, *mut c_void);
 
 // Callback signature for returning file paths, line numbers, and matching text snippets
 type MatchCallback = extern "C" fn(*const c_char, u64, *const c_char, *mut c_void);
+
+fn should_visit_entry(entry: &DirEntry) -> bool {
+    if entry.depth() == 0 {
+        return true;
+    }
+
+    let name = match entry.file_name().to_str() {
+        Some(s) => s,
+        None => return true,
+    };
+
+    if entry.file_type().map_or(false, |ft| ft.is_dir()) {
+        return !matches!(
+            name,
+            ".git" | ".jj" | ".hg" | ".svn" | ".cache" | "node_modules"
+        );
+    }
+
+    !matches!(name, "spectre.index")
+}
+
+fn configure_walk_builder(dir: &str, custom_ignore_path: *const c_char) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(dir);
+    builder
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .add_custom_ignore_filename(".rogueignore");
+
+    if !custom_ignore_path.is_null() {
+        let custom = unsafe { CStr::from_ptr(custom_ignore_path) }.to_string_lossy();
+        let custom_str = custom.as_ref();
+        if !custom_str.is_empty() {
+            if custom_str.contains('/') || custom_str.contains('\\') {
+                if Path::new(custom_str).exists() {
+                    let _ = builder.add_ignore(custom_str);
+                }
+            } else {
+                builder.add_custom_ignore_filename(custom_str);
+            }
+        }
+    }
+
+    builder.filter_entry(should_visit_entry);
+    builder
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn regexWalkDirectory(
@@ -18,15 +66,12 @@ pub extern "C" fn regexWalkDirectory(
     callback: WalkCallback,
     user_data: *mut c_void,
 ) {
-    if dir_path.is_null() { return; }
+    if dir_path.is_null() {
+        return;
+    }
 
     let dir = unsafe { CStr::from_ptr(dir_path) }.to_string_lossy();
-    let mut builder = WalkBuilder::new(dir.as_ref());
-
-    if !custom_ignore_path.is_null() {
-        let custom = unsafe { CStr::from_ptr(custom_ignore_path) }.to_string_lossy();
-        builder.add_custom_ignore_filename(custom.as_ref());
-    }
+    let builder = configure_walk_builder(dir.as_ref(), custom_ignore_path);
 
     for result in builder.build() {
         if let Ok(entry) = result {
@@ -51,10 +96,13 @@ struct CCallbackSink<'a> {
 impl<'a> Sink for CCallbackSink<'a> {
     type Error = io::Error;
 
-    fn matched(&mut self, _searcher: &grep::searcher::Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
-        // Use mat.bytes() instead of mat.line() to get the raw byte slice of the match
+    fn matched(
+        &mut self,
+        _searcher: &grep::searcher::Searcher,
+        mat: &SinkMatch<'_>,
+    ) -> Result<bool, Self::Error> {
         let line_text = String::from_utf8_lossy(mat.bytes());
-        
+
         if let Ok(line_c_str) = CString::new(line_text.trim_end().as_bytes()) {
             (self.callback)(
                 self.path_c_str.as_ptr(),
@@ -63,7 +111,7 @@ impl<'a> Sink for CCallbackSink<'a> {
                 self.user_data,
             );
         }
-        Ok(true) // Continue searching
+        Ok(true)
     }
 }
 
@@ -75,15 +123,19 @@ pub extern "C" fn regexSearchContents(
     callback: MatchCallback,
     user_data: *mut c_void,
 ) {
-    if dir_path.is_null() || query.is_null() { return; }
+    if dir_path.is_null() || query.is_null() {
+        return;
+    }
 
     let dir = unsafe { CStr::from_ptr(dir_path) }.to_string_lossy();
     let query_str = unsafe { CStr::from_ptr(query) }.to_string_lossy();
 
-    // Compile the Regex using Ripgrep's engine
-    let matcher = match RegexMatcherBuilder::new().case_insensitive(true).build(query_str.as_ref()) {
+    let matcher = match RegexMatcherBuilder::new()
+        .case_insensitive(true)
+        .build(query_str.as_ref())
+    {
         Ok(m) => m,
-        Err(_) => return, // Invalid regex
+        Err(_) => return,
     };
 
     let mut searcher = SearcherBuilder::new()
@@ -91,13 +143,8 @@ pub extern "C" fn regexSearchContents(
         .line_number(true)
         .build();
 
-    let mut builder = WalkBuilder::new(dir.as_ref());
-    if !custom_ignore_path.is_null() {
-        let custom = unsafe { CStr::from_ptr(custom_ignore_path) }.to_string_lossy();
-        builder.add_custom_ignore_filename(custom.as_ref());
-    }
+    let builder = configure_walk_builder(dir.as_ref(), custom_ignore_path);
 
-    // Traverse directory and search matching files
     for result in builder.build() {
         if let Ok(entry) = result {
             if entry.file_type().map_or(false, |ft| ft.is_file()) {

@@ -23,6 +23,7 @@ cc_library(
     deps = [
         "//algorithms:algorithms",
         "//document:document",
+        "@utf8proc//:utf8proc",
     ],
     visibility = ["//visibility:public"],
 )

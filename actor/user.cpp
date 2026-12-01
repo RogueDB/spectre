@@ -12,6 +12,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 #endif
 
 namespace rogue
@@ -313,31 +317,149 @@ namespace rogue
         m_history.erase(buffer);
     }
 
+    #ifndef _WIN32
+        [[nodiscard]] std::string base64Encode(const std::string_view input)
+        {
+            static constexpr char kTable[]{
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            };
+            std::string out;
+            out.reserve(((input.size() + 2ULL) / 3ULL) * 4ULL);
+
+            size_t i{ 0ULL };
+            while (i + 3ULL <= input.size())
+            {
+                const uint32_t triple{
+                    (static_cast<uint32_t>(static_cast<unsigned char>(input[i])) << 16U) |
+                    (static_cast<uint32_t>(static_cast<unsigned char>(input[i + 1ULL])) << 8U) |
+                    static_cast<uint32_t>(static_cast<unsigned char>(input[i + 2ULL]))
+                };
+                out.push_back(kTable[(triple >> 18U) & 0x3FU]);
+                out.push_back(kTable[(triple >> 12U) & 0x3FU]);
+                out.push_back(kTable[(triple >> 6U) & 0x3FU]);
+                out.push_back(kTable[triple & 0x3FU]);
+                i += 3ULL;
+            }
+
+            const size_t rem{ input.size() - i };
+            if (rem == 1ULL)
+            {
+                const uint32_t triple{ static_cast<uint32_t>(static_cast<unsigned char>(input[i])) << 16U };
+                out.push_back(kTable[(triple >> 18U) & 0x3FU]);
+                out.push_back(kTable[(triple >> 12U) & 0x3FU]);
+                out.push_back('=');
+                out.push_back('=');
+            }
+            else if (rem == 2ULL)
+            {
+                const uint32_t triple{
+                    (static_cast<uint32_t>(static_cast<unsigned char>(input[i])) << 16U) |
+                    (static_cast<uint32_t>(static_cast<unsigned char>(input[i + 1ULL])) << 8U)
+                };
+                out.push_back(kTable[(triple >> 18U) & 0x3FU]);
+                out.push_back(kTable[(triple >> 12U) & 0x3FU]);
+                out.push_back(kTable[(triple >> 6U) & 0x3FU]);
+                out.push_back('=');
+            }
+            return out;
+        }
+
+        [[nodiscard]] bool pipeToClipboardCmd(const char* cmd, const std::string_view text) noexcept
+        {
+            FILE* pipe{ ::popen(cmd, "w") };
+            if (!pipe) return false;
+            const size_t written{ std::fwrite(text.data(), 1ULL, text.size(), pipe) };
+            const int rc{ ::pclose(pipe) };
+            return (written == text.size()) && (rc == 0);
+        }
+#endif
+
     void User::copyToSystemClipboard(const std::string_view text) const noexcept
     {
         if (text.empty()) return;
+
 #ifdef _WIN32
-        if (OpenClipboard(nullptr))
+        // Normalize lone '\n' -> "\r\n" for Windows clipboard consumers
+        std::string crlfText;
+        crlfText.reserve(text.size() + 16ULL);
+        for (size_t i{ 0ULL }; i < text.size(); ++i)
         {
-            EmptyClipboard();
-            const size_t bytes{ text.size() + 1ULL };
-            HGLOBAL hMem{ GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(bytes)) };
-            if (hMem)
+            if (text[i] == '\n' && (i == 0ULL || text[i - 1ULL] != '\r'))
             {
-                void* dst{ GlobalLock(hMem) };
-                if (dst)
-                {
-                    std::memcpy(dst, text.data(), text.size());
-                    static_cast<char*>(dst)[text.size()] = '\0';
-                    GlobalUnlock(hMem);
-                    SetClipboardData(CF_TEXT, hMem);
-                }
-                else
+                crlfText.push_back('\r');
+            }
+            crlfText.push_back(text[i]);
+        }
+
+        const int wideCount{ MultiByteToWideChar(
+            CP_UTF8, 0, crlfText.data(), static_cast<int>(crlfText.size()), nullptr, 0) };
+        if (wideCount <= 0) return;
+
+        // Retry briefly in case Windows Clipboard History service momentarily holds the lock
+        bool opened{ false };
+        for (int attempt{ 0 }; attempt < 5; ++attempt)
+        {
+            if (OpenClipboard(nullptr))
+            {
+                opened = true;
+                break;
+            }
+            Sleep(2);
+        }
+        if (!opened) return;
+
+        EmptyClipboard();
+        const SIZE_T byteCount{ static_cast<SIZE_T>(wideCount + 1) * sizeof(wchar_t) };
+        HGLOBAL hMem{ GlobalAlloc(GMEM_MOVEABLE, byteCount) };
+        if (hMem)
+        {
+            auto* dst{ static_cast<wchar_t*>(GlobalLock(hMem)) };
+            if (dst)
+            {
+                MultiByteToWideChar(
+                    CP_UTF8, 0, crlfText.data(), static_cast<int>(crlfText.size()), dst, wideCount);
+                dst[wideCount] = L'\0';
+                GlobalUnlock(hMem);
+                if (!SetClipboardData(CF_UNICODETEXT, hMem))
                 {
                     GlobalFree(hMem);
                 }
             }
-            CloseClipboard();
+            else
+            {
+                GlobalFree(hMem);
+            }
+        }
+        CloseClipboard();
+#else
+        // Only touch terminal/OS clipboard when running interactively in a real TTY (avoids slowing down unit tests!)
+        if (::isatty(STDOUT_FILENO) != 1) return;
+
+        // 1. Emit OSC 52 clipboard sequence directly to the attached terminal (works over SSH, Wayland, X11)
+        if (text.size() <= 74994ULL)
+        {
+            std::string osc52{ "\033]52;c;" };
+            osc52.append(base64Encode(text));
+            osc52.push_back('\007');
+
+            size_t total{ 0ULL };
+            while (total < osc52.size())
+            {
+                const ssize_t n{ ::write(STDOUT_FILENO, osc52.data() + total, osc52.size() - total) };
+                if (n <= 0) break;
+                total += static_cast<size_t>(n);
+            }
+        }
+
+        // 2. Also populate native Wayland / X11 desktop clipboard if available (for terminals with OSC 52 disabled)
+        if (std::getenv("WAYLAND_DISPLAY") != nullptr)
+        {
+            if (pipeToClipboardCmd("wl-copy 2>/dev/null", text)) return;
+        }
+        if (std::getenv("DISPLAY") != nullptr)
+        {
+            if (pipeToClipboardCmd("xclip -selection clipboard 2>/dev/null", text)) return;
+            (void)pipeToClipboardCmd("xsel --clipboard --input 2>/dev/null", text);
         }
 #endif
     }

@@ -1281,10 +1281,15 @@ R"(=============================================================================
         if (!m_completionPopup.m_active || m_completionPopup.m_result.m_items.empty()) { removeOverlay(); return; }
 
         const Window& win{ getActiveWindow() };
-        uint32_t cursorLine{ 0U }, cursorCol{ 0U };
-        computeCursorLineAndColumn(win.getDocument(), win.m_cursorIndex, cursorLine, cursorCol);
+        uint32_t cursorVisualRow{ 0U };
+        uint32_t cursorVisualCol{ 0U };
+        win.getCursorVisualPosition(win.m_cursorIndex, cursorVisualRow, cursorVisualCol);
 
-        const uint32_t visibleLine{ (cursorLine >= win.m_scrollOffset) ? (cursorLine - static_cast<uint32_t>(win.m_scrollOffset)) : 0U };
+        const uint32_t visibleLine{
+            (cursorVisualRow >= win.m_scrollOffset)
+                ? (cursorVisualRow - win.m_scrollOffset)
+                : 0U
+        };
         const uint32_t headerOffset{ win.m_showHeader ? 1U : 0U };
 
         size_t maxContentWidth{ 28ULL };
@@ -1292,10 +1297,10 @@ R"(=============================================================================
         {
             const size_t badgeLen{ formatCompletionKindBadge(item.m_kind).size() };
             const size_t detailLen{ item.m_detail.empty() ? 0ULL : (2ULL + item.m_detail.size()) };
-            maxContentWidth = std::max(maxContentWidth, 4UL + badgeLen + item.m_label.size() + detailLen);
+            maxContentWidth = std::max<size_t>(maxContentWidth, 4ULL + badgeLen + item.m_label.size() + detailLen);
         }
 
-        const uint32_t cursorScreenX{ win.m_x + win.m_gutterWidth + cursorCol };
+        const uint32_t cursorScreenX{ win.m_x + win.m_gutterWidth + cursorVisualCol };
         const uint32_t cursorScreenY{ win.m_y + headerOffset + visibleLine };
 
         const PopupRect rect{ computeCompletionPopupRect(
@@ -1314,7 +1319,13 @@ R"(=============================================================================
             if (&o.getDocument() == &m_completionOverlayBuffer) { overlay = &o; break; }
         }
 
-        const bool boundsChanged{ !overlay || overlay->m_x != rect.m_x || overlay->m_y != rect.m_y || overlay->m_width != rect.m_width || overlay->m_height != rect.m_height };
+        const bool boundsChanged{
+            !overlay ||
+            overlay->m_x != rect.m_x ||
+            overlay->m_y != rect.m_y ||
+            overlay->m_width != rect.m_width ||
+            overlay->m_height != rect.m_height
+        };
         if (!m_completionOverlayDirty && !boundsChanged && !directionChanged) return;
 
         renderCompletionPopupBuffer(m_completionPopup, rect.m_width, rect.m_height, m_completionOverlayBuffer);

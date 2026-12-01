@@ -151,10 +151,22 @@ namespace
                 continue;
             }
 
-            const wchar_t wc{ rec.Event.KeyEvent.uChar.UnicodeChar };
+            wchar_t wc{ rec.Event.KeyEvent.uChar.UnicodeChar };
             if (wc == 0)
             {
-                continue;
+                const DWORD ctrlMask{ LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED };
+                const DWORD altShiftMask{ LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED | SHIFT_PRESSED };
+                if (rec.Event.KeyEvent.bKeyDown &&
+                    rec.Event.KeyEvent.wVirtualKeyCode == 'C' &&
+                    (rec.Event.KeyEvent.dwControlKeyState & ctrlMask) != 0 &&
+                    (rec.Event.KeyEvent.dwControlKeyState & altShiftMask) == 0)
+                {
+                    wc = 0x03;
+                }
+                else
+                {
+                    continue;
+                }
             }
 
             wchar_t utf16[2]{};

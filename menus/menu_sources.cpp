@@ -437,6 +437,22 @@ namespace rogue
         model.m_highlightTargetLineBg = false;
         model.m_options.clear();
 
+        auto cleanRelDir = [](std::string_view dir) -> std::string
+        {
+            while (dir.starts_with("./") || dir.starts_with(".\\"))
+            {
+                dir.remove_prefix(2ULL);
+            }
+            while (dir.size() > 1ULL && (dir.back() == '/' || dir.back() == '\\'))
+            {
+                dir.remove_suffix(1ULL);
+            }
+            if (dir == ".") return {};
+            std::string out{ dir };
+            std::replace(out.begin(), out.end(), '\\', '/');
+            return out;
+        };
+
         if (!model.m_query.empty())
         {
             const auto matches{ fuzzySearchPaths(model.m_query, m_allFiles) };
@@ -446,7 +462,7 @@ namespace rogue
                 const auto [filename, directory] = splitPath(m.m_filePath);
                 model.m_options.push_back(MenuOption{
                     std::string(filename),
-                    std::string(directory),
+                    cleanRelDir(directory),
                     m.m_filePath,
                     0ULL,
                     0ULL,
@@ -470,7 +486,7 @@ namespace rogue
                 const auto [filename, directory] = splitPath(path);
                 model.m_options.push_back(MenuOption{
                     std::string(filename),
-                    std::string(directory),
+                    cleanRelDir(directory),
                     path,
                     0ULL,
                     0ULL,

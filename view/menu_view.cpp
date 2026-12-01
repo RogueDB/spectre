@@ -10,9 +10,126 @@ namespace rogue
 {
     namespace
     {
+        constexpr uint32_t kMenuTabStopWidth{ 4U };
+
         [[nodiscard]] uint32_t getInputRowCount(const MenuModel& model) noexcept
         {
             return model.m_inputs.empty() ? 1U : static_cast<uint32_t>(model.m_inputs.size());
+        }
+
+        uint32_t blitMenuSpan(
+            ViewBuffer& buffer,
+            const uint32_t screenCols,
+            const uint32_t screenRows,
+            const uint32_t row,
+            const uint32_t col,
+            const uint32_t tabOriginCol,
+            const std::string_view text,
+            const uint32_t fg,
+            const uint32_t bg,
+            const bool isBold,
+            const uint32_t maxCol) noexcept
+        {
+            const uint32_t colLimit{ std::min(screenCols, maxCol) };
+            if (row >= screenRows || col >= colLimit) return col;
+
+            uint32_t currentCol{ col };
+            size_t byteIdx{ 0ULL };
+
+            while (byteIdx < text.size() && currentCol < colLimit)
+            {
+                char32_t cp{ U' ' };
+                size_t cpBytes{ 1ULL };
+                uint32_t cellWidth{ 1U };
+
+                const uint8_t b0{ static_cast<uint8_t>(text[byteIdx]) };
+                if (b0 == static_cast<uint8_t>('\t'))
+                {
+                    cp = U' ';
+                    const uint32_t relCol{ (currentCol >= tabOriginCol) ? (currentCol - tabOriginCol) : currentCol };
+                    cellWidth = kMenuTabStopWidth - (relCol % kMenuTabStopWidth);
+                }
+                else if (b0 < 0x80U)
+                {
+                    cp = (b0 < 0x20U || b0 == 0x7FU) ? U' ' : static_cast<char32_t>(b0);
+                }
+                else
+                {
+                    utf8proc_int32_t decoded{ 0 };
+                    const auto* ptr{ reinterpret_cast<const utf8proc_uint8_t*>(text.data() + byteIdx) };
+                    const utf8proc_ssize_t res{ utf8proc_iterate(ptr, static_cast<utf8proc_ssize_t>(text.size() - byteIdx), &decoded) };
+                    if (res > 0)
+                    {
+                        cp = static_cast<char32_t>(decoded);
+                        cpBytes = static_cast<size_t>(res);
+                        const int32_t w{ utf8proc_charwidth(decoded) };
+                        cellWidth = (w > 0) ? static_cast<uint32_t>(w) : 1U;
+                    }
+                    else
+                    {
+                        cp = 0xFFFDU;
+                    }
+                }
+
+                if (b0 != static_cast<uint8_t>('\t') && cellWidth > 1U && (currentCol + cellWidth) > colLimit)
+                {
+                    break;
+                }
+
+                const uint32_t drawCells{ std::min(cellWidth, colLimit - currentCol) };
+                for (uint32_t w{ 0U }; w < drawCells; ++w)
+                {
+                    const uint32_t idx{ (row * screenCols) + currentCol + w };
+                    if (idx < buffer.m_codepoints.size())
+                    {
+                        buffer.m_codepoints[idx] = (w == 0U) ? cp : U' ';
+                        buffer.m_foreground[idx] = fg;
+                        buffer.m_background[idx] = bg;
+
+                        const uint64_t bit{ 1ULL << (idx % 64ULL) };
+                        const size_t word{ idx / 64ULL };
+                        if (word < buffer.m_bold.size())
+                        {
+                            if (isBold) buffer.m_bold[word] |= bit;
+                            else buffer.m_bold[word] &= ~bit;
+                        }
+                    }
+                }
+
+                currentCol += drawCells;
+                byteIdx += cpBytes;
+            }
+
+            return currentCol;
+        }
+
+        void renderMenuOptionRow(
+            ViewBuffer& buffer,
+            const uint32_t screenCols,
+            const uint32_t screenRows,
+            const uint32_t row,
+            const uint32_t x,
+            const uint32_t limitCols,
+            const MenuOption& opt,
+            const bool isSelected,
+            const uint32_t fg,
+            const uint32_t fgDetail,
+            const uint32_t bg) noexcept
+        {
+            const uint32_t textOrigin{ x + 2U };
+            uint32_t nextCol{
+                blitMenuSpan(buffer, screenCols, screenRows, row, x, x, isSelected ? "> " : "  ", fg, bg, isSelected, limitCols)
+            };
+            nextCol = blitMenuSpan(
+                buffer, screenCols, screenRows, row, nextCol, textOrigin, opt.m_label, fg, bg, isSelected, limitCols);
+
+            if (!opt.m_detail.empty() && nextCol < limitCols)
+            {
+                nextCol = blitMenuSpan(
+                    buffer, screenCols, screenRows, row, nextCol, textOrigin, "\t", fgDetail, bg, isSelected, limitCols);
+                blitMenuSpan(
+                    buffer, screenCols, screenRows, row, nextCol, textOrigin, opt.m_detail, fgDetail, bg, isSelected, limitCols);
+            }
         }
 
         void renderInputRows(
@@ -103,7 +220,13 @@ namespace rogue
             }
 
             const size_t maxVisible{ (height > listStartOffset) ? static_cast<size_t>(height - listStartOffset) : 0ULL };
-            if (maxVisible == 0ULL || model.m_options.empty()) return;
+            if (maxVisible == 0ULL) return;
+
+            if (model.m_options.empty())
+            {
+                blitMenuText(buffer, screenCols, screenRows, y + listStartOffset, x + 2U, model.m_emptyHint, ACCENT_BLUE, BAR_BACKGROUND, false, maxCols);
+                return;
+            }
 
             const size_t scrollOffset{ (model.m_selectedIndex >= maxVisible)
                 ? (model.m_selectedIndex - maxVisible + 1ULL)
@@ -117,8 +240,10 @@ namespace rogue
                 const uint32_t row{ y + listStartOffset + static_cast<uint32_t>(i) };
                 if (row >= screenRows) break;
 
+                const MenuOption& opt{ model.m_options[optIdx] };
                 const bool isSelected{ optIdx == model.m_selectedIndex };
                 const uint32_t fg{ isSelected ? BACKGROUND : FOREGROUND };
+                const uint32_t fgDetail{ isSelected ? ACCENT_GREY : ACCENT_BLUE };
                 const uint32_t bg{ isSelected ? ACCENT_GREEN : BAR_BACKGROUND };
 
                 for (uint32_t c{ 0U }; c < width && (x + c) < screenCols; ++c)
@@ -132,8 +257,7 @@ namespace rogue
                     }
                 }
 
-                const std::string itemText{ (isSelected ? "> " : "  ") + model.m_options[optIdx].m_label };
-                blitMenuText(buffer, screenCols, screenRows, row, x, itemText, fg, bg, isSelected, maxCols);
+                renderMenuOptionRow(buffer, screenCols, screenRows, row, x, maxCols, opt, isSelected, fg, fgDetail, bg);
             }
         }
     }
@@ -150,84 +274,7 @@ namespace rogue
         const bool isBold,
         const uint32_t maxCol) noexcept
     {
-        const uint32_t colLimit{ std::min(screenCols, maxCol) };
-        if (row >= screenRows || col >= colLimit) return;
-
-        uint32_t currentCol{ col };
-        size_t byteIdx{ 0ULL };
-
-        while (byteIdx < text.size() && currentCol < colLimit)
-        {
-            char32_t cp{ U' ' };
-            size_t cpBytes{ 1ULL };
-            uint32_t cellWidth{ 1U };
-
-            const uint8_t b0{ static_cast<uint8_t>(text[byteIdx]) };
-            if (b0 < 0x80U)
-            {
-                cp = static_cast<char32_t>(b0);
-            }
-            else
-            {
-                utf8proc_int32_t decoded{ 0 };
-                const auto* ptr{ reinterpret_cast<const utf8proc_uint8_t*>(text.data() + byteIdx) };
-                const utf8proc_ssize_t res{ utf8proc_iterate(ptr, static_cast<utf8proc_ssize_t>(text.size() - byteIdx), &decoded) };
-                if (res > 0)
-                {
-                    cp = static_cast<char32_t>(decoded);
-                    cpBytes = static_cast<size_t>(res);
-                    const int32_t w{ utf8proc_charwidth(decoded) };
-                    cellWidth = (w > 0) ? static_cast<uint32_t>(w) : 1U;
-                }
-                else
-                {
-                    cp = 0xFFFDU;
-                }
-            }
-
-            if (cellWidth > 1U && (currentCol + cellWidth) > colLimit)
-            {
-                break;
-            }
-
-            const uint32_t idx{ (row * screenCols) + currentCol };
-            if (idx < buffer.m_codepoints.size())
-            {
-                buffer.m_codepoints[idx] = cp;
-                buffer.m_foreground[idx] = fg;
-                buffer.m_background[idx] = bg;
-
-                const uint64_t bit{ 1ULL << (idx % 64ULL) };
-                const size_t word{ idx / 64ULL };
-                if (word < buffer.m_bold.size())
-                {
-                    if (isBold) buffer.m_bold[word] |= bit;
-                    else buffer.m_bold[word] &= ~bit;
-                }
-            }
-
-            for (uint32_t w{ 1U }; w < cellWidth && (currentCol + w) < colLimit; ++w)
-            {
-                const uint32_t padIdx{ (row * screenCols) + currentCol + w };
-                if (padIdx < buffer.m_codepoints.size())
-                {
-                    buffer.m_codepoints[padIdx] = U' ';
-                    buffer.m_foreground[padIdx] = fg;
-                    buffer.m_background[padIdx] = bg;
-
-                    const uint64_t bit{ 1ULL << (padIdx % 64ULL) };
-                    const size_t word{ padIdx / 64ULL };
-                    if (word < buffer.m_bold.size())
-                    {
-                        if (isBold) buffer.m_bold[word] |= bit;
-                        else buffer.m_bold[word] &= ~bit;
-                    }
-                }
-            }
-
-            currentCol += cellWidth;
-            byteIdx += cpBytes;
-        }
+        (void)blitMenuSpan(buffer, screenCols, screenRows, row, col, col, text, fg, bg, isBold, maxCol);
     }
 
     void renderMenu(
@@ -238,19 +285,15 @@ namespace rogue
     {
         if (!model.m_showPreview)
         {
-            const uint32_t width{ std::min(screenCols > 4U ? screenCols - 4U : screenCols, 80U) };
-            const uint32_t height{ std::min(screenRows > 4U ? screenRows - 4U : screenRows, 15U) };
+            const uint32_t width{ (screenCols > 4U) ? (screenCols - 4U) : screenCols };
+            const uint32_t height{ std::min(screenRows > 4U ? screenRows - 4U : screenRows, 18U) };
             const uint32_t x{ (screenCols > width) ? (screenCols - width) / 2U : 0U };
             const uint32_t y{ (screenRows > height) ? (screenRows - height) / 3U : 0U };
             renderMenu(model, buffer, screenCols, screenRows, x, y, width, height);
             return;
         }
 
-        const uint32_t width{ (screenCols > 4U) ? (screenCols - 4U) : screenCols };
-        const uint32_t height{ (screenRows > 2U) ? (screenRows - 2U) : screenRows };
-        const uint32_t x{ (screenCols > width) ? (screenCols - width) / 2U : 0U };
-        const uint32_t y{ (screenRows > height) ? (screenRows - height) / 2U : 0U };
-        renderMenu(model, buffer, screenCols, screenRows, x, y, width, height);
+        renderMenu(model, buffer, screenCols, screenRows, 0U, 0U, screenCols, screenRows);
     }
 
     void renderMenu(
@@ -329,7 +372,7 @@ namespace rogue
             }
         }
 
-        // Section 2: Options List
+        // Section 2: Options List (uses 100% of leftLimitCols with <filename>\t<relative_dir>)
         const size_t maxVisible{ static_cast<size_t>(height - listStartOffset) };
         const size_t scrollOffset{ (model.m_selectedIndex >= maxVisible)
             ? (model.m_selectedIndex - maxVisible + 1ULL)
@@ -360,20 +403,7 @@ namespace rogue
                     buffer.m_background[(row * screenCols) + x + c] = bg;
                 }
 
-                blitMenuText(buffer, screenCols, screenRows, row, x, isSelected ? "> " : "  ", fg, bg, isSelected, leftLimitCols);
-
-                const uint32_t labelWidth{ (leftWidth > 8U)
-                    ? std::min(leftWidth - 6U, std::max(20U, (leftWidth - 4U) / 2U))
-                    : 10U };
-                const uint32_t labelLimitCols{ std::min(leftLimitCols, x + 2U + labelWidth) };
-                blitMenuText(buffer, screenCols, screenRows, row, x + 2U, opt.m_label, fg, bg, isSelected, labelLimitCols);
-
-                const uint32_t renderedLabelWidth{ std::min<uint32_t>(static_cast<uint32_t>(opt.m_label.size()), labelWidth) };
-                const uint32_t detailCol{ x + 4U + renderedLabelWidth };
-                if (detailCol < leftLimitCols && !opt.m_detail.empty())
-                {
-                    blitMenuText(buffer, screenCols, screenRows, row, detailCol, opt.m_detail, fgDetail, bg, isSelected, leftLimitCols);
-                }
+                renderMenuOptionRow(buffer, screenCols, screenRows, row, x, leftLimitCols, opt, isSelected, fg, fgDetail, bg);
             }
         }
 
@@ -455,7 +485,7 @@ namespace rogue
                     uint32_t spanWidth{ 1U };
                     if (cp == U'\t')
                     {
-                        spanWidth = 4U;
+                        spanWidth = kMenuTabStopWidth - (col % kMenuTabStopWidth);
                     }
                     else if (cp >= 0x80U)
                     {
