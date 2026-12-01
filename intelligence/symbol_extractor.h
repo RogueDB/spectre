@@ -104,6 +104,18 @@ namespace rogue
         std::string_view src,
         const std::string& currentOwner,
         FileSymbols& out);
+        
+    void walkTsNode(
+    	TSNode node,
+    	std::string_view src,
+    	const std::string& currentOwner,
+    	FileSymbols& out);
+    	
+    void walkMarkdownNode(
+    	TSNode node,
+    	std::string_view src,
+    	const std::string& currentOwner,
+    	FileSymbols& out);
 
     class SymbolExtractor
     {

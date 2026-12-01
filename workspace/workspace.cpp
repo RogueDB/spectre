@@ -23,16 +23,18 @@ namespace rogue
             std::decay_t<decltype(kCHighlightQuery)> m_query;
         };
 
-        const std::array<AdapterSpec, 9> kAdapterSpecs{{
-            { Language::C,          tree_sitter_c,          kCHighlightQuery      },
-            { Language::Cpp,        tree_sitter_cpp,        kCppHighlightQuery    },
-            { Language::Go,         tree_sitter_go,         kGoHighlightQuery     },
-            { Language::JavaScript, tree_sitter_javascript, kJsHighlightQuery     },
-            { Language::Rust,       tree_sitter_rust,       kRustHighlightQuery   },
-            { Language::Java,       tree_sitter_java,       kJavaHighlightQuery   },
-            { Language::CSharp,     tree_sitter_c_sharp,    kCSharpHighlightQuery },
-            { Language::Python,     tree_sitter_python,     kPythonHighlightQuery },
-            { Language::Proto,      tree_sitter_proto,      kProtoHighlightQuery  },
+        const std::array<AdapterSpec, 11> kAdapterSpecs{{
+            { Language::C,          tree_sitter_c,          kCHighlightQuery        },
+            { Language::Cpp,        tree_sitter_cpp,        kCppHighlightQuery      },
+            { Language::Go,         tree_sitter_go,         kGoHighlightQuery       },
+            { Language::JavaScript, tree_sitter_javascript, kJsHighlightQuery       },
+            { Language::Rust,       tree_sitter_rust,       kRustHighlightQuery     },
+            { Language::Java,       tree_sitter_java,       kJavaHighlightQuery     },
+            { Language::CSharp,     tree_sitter_c_sharp,    kCSharpHighlightQuery   },
+            { Language::Python,     tree_sitter_python,     kPythonHighlightQuery   },
+            { Language::Proto,      tree_sitter_proto,      kProtoHighlightQuery    },
+            { Language::TypeScript, tree_sitter_typescript, kTsHighlightQuery       },
+            { Language::Markdown,   tree_sitter_markdown,   kMarkdownHighlightQuery },
         }};
 
         struct SplitSizes

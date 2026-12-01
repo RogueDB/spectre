@@ -274,7 +274,7 @@ namespace rogue
         bool acceptCompletionPopup();
 
     private:
-        static constexpr size_t kAdapterCount{ 9ULL };
+        static constexpr size_t kAdapterCount{ 11ULL };
 
         // Owned document storage (pointer-stable)
         Buffer m_defaultBuffer{};

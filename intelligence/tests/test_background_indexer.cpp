@@ -156,6 +156,7 @@ TEST(BackgroundIndexerTest, MultiThreadIndexingCacheHitIncrementalUpdateAndDelet
     writeTextFile(repoDir / "c.py", "def py_fn():\n    pass\n");
     writeTextFile(repoDir / "d.proto", "syntax = \"proto3\";\nmessage Msg { string id = 1; }\n");
     writeTextFile(repoDir / "README.md", "# ignored non-code file\n");
+    writeTextFile(repoDir / "NOTES.txt", "ignored non-code file\n");
 
     auto enumerateAll = [&](const std::filesystem::path&) -> std::vector<std::string> {
         return {
@@ -165,7 +166,7 @@ TEST(BackgroundIndexerTest, MultiThreadIndexingCacheHitIncrementalUpdateAndDelet
             "b.go",
             "c.py",
             "d.proto",
-            "README.md",      // unsupported language skipped
+            "NOTES.txt",      // unsupported language skipped
             "ghost.cpp"       // missing on disk -> counted in failedFiles
         };
     };

@@ -18,6 +18,8 @@ extern "C"
     const TSLanguage* tree_sitter_c_sharp();
     const TSLanguage* tree_sitter_python();
     const TSLanguage* tree_sitter_proto();
+    const TSLanguage* tree_sitter_typescript();
+    const TSLanguage* tree_sitter_markdown();
 }
 
 namespace rogue
@@ -566,6 +568,124 @@ namespace rogue
         (oneof_field (identifier) @variable.member)
         (map_field (identifier) @variable.member)
         (enum_field (identifier) @constant)
+        )"
+    };
+    
+    // TypeScript
+    constexpr std::string_view kTsHighlightQuery{
+        R"(
+        ;; Comments
+        (comment) @comment
+
+        ;; Strings, Regex & Escapes
+        (string) @string
+        (template_string) @string
+        (regex) @string
+        (escape_sequence) @string.escape
+
+        ;; Numbers, Booleans & Built-ins
+        (number) @number
+        (true) @boolean
+        (false) @boolean
+        (null) @constant.builtin
+        (undefined) @constant.builtin
+        (this) @variable.builtin
+        (super) @variable.builtin
+
+        ;; Decorators
+        (decorator) @attribute
+
+        ;; Types, Interfaces & Namespaces
+        (predefined_type) @type.builtin
+        (type_identifier) @type
+        (class_declaration name: (type_identifier) @type)
+        (interface_declaration name: (type_identifier) @type)
+        (type_alias_declaration name: (type_identifier) @type)
+        (enum_declaration name: (identifier) @type)
+        (new_expression constructor: (identifier) @type)
+
+        ;; Storage, Declaration & Type-System Keywords
+        [
+          "function" "var" "let" "const" "class" "extends" "implements"
+          "interface" "type" "enum" "namespace" "module" "declare"
+          "abstract" "public" "private" "protected" "readonly" "override"
+          "static" "get" "set" "import" "export" "from" "as" "satisfies"
+          "async" "new" "delete" "typeof" "keyof" "instanceof" "void"
+          "in" "of" "is" "infer" "asserts"
+        ] @keyword.storage
+
+        ;; Control Flow Keywords
+        [
+          "return" "if" "else" "for" "while" "do" "switch" "case"
+          "default" "break" "continue" "yield" "await"
+          "try" "catch" "finally" "throw" "debugger"
+        ] @keyword
+
+        ;; Parameters, Properties & Members
+        (required_parameter pattern: (identifier) @variable.parameter)
+        (optional_parameter pattern: (identifier) @variable.parameter)
+        (property_signature name: (property_identifier) @variable.member)
+        (public_field_definition name: (property_identifier) @variable.member)
+        (pair key: (property_identifier) @variable.member)
+        (shorthand_property_identifier) @variable.member
+        (member_expression property: (property_identifier) @variable.member)
+
+        ;; Functions & Method Calls
+        (function_declaration name: (identifier) @function)
+        (function_signature name: (identifier) @function)
+        (method_definition name: (property_identifier) @function.method)
+        (method_signature name: (property_identifier) @function.method)
+        (variable_declarator name: (identifier) @function value: (arrow_function))
+        (variable_declarator name: (identifier) @function value: (function_expression))
+        (call_expression function: (identifier) @function)
+        (call_expression function: (member_expression property: (property_identifier) @function.method))
+        )"
+    };
+
+    // Markdown (block grammar: tree_sitter_markdown)
+    constexpr std::string_view kMarkdownHighlightQuery{
+        R"(
+        ;; Headings
+        (atx_heading (atx_h1_marker) @keyword)
+        (atx_heading (atx_h2_marker) @keyword)
+        (atx_heading (atx_h3_marker) @keyword)
+        (atx_heading (atx_h4_marker) @keyword)
+        (atx_heading (atx_h5_marker) @keyword)
+        (atx_heading (atx_h6_marker) @keyword)
+        (atx_heading heading_content: (inline) @type)
+        (setext_heading heading_content: (paragraph) @type)
+        (setext_h1_underline) @keyword
+        (setext_h2_underline) @keyword
+
+        ;; Code Blocks
+        (fenced_code_block_delimiter) @preproc
+        (info_string (language) @namespace)
+        (code_fence_content) @string
+        (indented_code_block) @string
+
+        ;; Blockquotes & Thematic Breaks
+        (block_quote_marker) @comment
+        (block_quote (paragraph) @comment)
+        (thematic_break) @comment
+
+        ;; Lists & Task Lists
+        (list_marker_minus) @keyword.storage
+        (list_marker_plus) @keyword.storage
+        (list_marker_star) @keyword.storage
+        (list_marker_dot) @keyword.storage
+        (list_marker_parenthesis) @keyword.storage
+        (task_list_marker_checked) @boolean
+        (task_list_marker_unchecked) @constant.builtin
+
+        ;; Link Reference Definitions
+        (link_reference_definition (link_label) @function)
+        (link_reference_definition (link_destination) @string)
+        (link_reference_definition (link_title) @comment)
+
+        ;; Tables & Raw HTML
+        (pipe_table_header) @type
+        (pipe_table_delimiter_row) @comment
+        (html_block) @preproc
         )"
     };
 

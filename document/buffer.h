@@ -22,7 +22,9 @@ namespace rogue
         Java,
         CSharp,
         Python,
-        Proto
+        Proto,
+        TypeScript,
+        Markdown
     };
 
     class Buffer

@@ -55,7 +55,9 @@ namespace rogue
             if (language == tree_sitter_java())       return "java";
             if (language == tree_sitter_c_sharp())    return "c_sharp";
             if (language == tree_sitter_python())     return "python";
-            if (language == tree_sitter_proto())     return "proto";
+            if (language == tree_sitter_proto())      return "proto";
+            if (language == tree_sitter_typescript()) return "typescript";
+            if (language == tree_sitter_markdown())   return "markdown";
 
             return "unknown";
         }

@@ -102,10 +102,12 @@ namespace rogue
         }
         if (path.ends_with(".go")) return Language::Go;
         if (path.ends_with(".js")) return Language::JavaScript;
+        if (path.ends_with(".ts")) return Language::TypeScript;
         if (path.ends_with(".rs")) return Language::Rust;
         if (path.ends_with(".java")) return Language::Java;
         if (path.ends_with(".cs")) return Language::CSharp;
         if (path.ends_with(".py") || path.ends_with(".pyi")) return Language::Python;
+        if (path.ends_with(".md")) return Language::Markdown;
         if (path.ends_with(".c"))
         {
             return Language::C;

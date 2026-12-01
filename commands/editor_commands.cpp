@@ -1373,10 +1373,12 @@ namespace rogue
             switch (cmd.m_action)
             {
                 case Action::InsertChar:
-                    if (ws && user.m_mode == Mode::Insert && cmd.m_targetChar == U'\t' && ws->triggerCompletionPopup(false))
+                    if (!user.m_input.isInBracketedPaste() && ws && user.m_mode == Mode::Insert &&
+                        cmd.m_targetChar == U'\t' && ws->triggerCompletionPopup(false))
                     {
                         return;
                     }
+
                     ensureInsertCapture();
                     if (ws && cmd.m_targetChar >= 32U && cmd.m_targetChar < 127U)
                     {
@@ -1413,7 +1415,11 @@ namespace rogue
                     if (ws && ws->isCompletionPopupActive()) ws->dismissCompletionPopup();
                     ensureInsertCapture();
 
-                    const std::string indent{ extractLineLeadingIndent(buf, win.m_cursorIndex, win.m_cursorIndex) };
+                    const std::string indent{
+                        user.m_input.isInBracketedPaste()
+                            ? std::string{}
+                            : extractLineLeadingIndent(buf, win.m_cursorIndex, win.m_cursorIndex) };
+
                     std::string toInsert;
                     toInsert.reserve(1ULL + indent.size());
                     toInsert.push_back('\n');
@@ -1569,7 +1575,11 @@ namespace rogue
                     const size_t i{ idx - 1ULL };
                     syncInsertSpanToCursor(i, cursors[i].m_offset);
 
-                    const std::string indent{ extractLineLeadingIndent(buf, cursors[i].m_offset, cursors[i].m_offset) };
+                    const std::string indent{
+                        user.m_input.isInBracketedPaste()
+                            ? std::string{}
+                            : extractLineLeadingIndent(buf, cursors[i].m_offset, cursors[i].m_offset) };
+                    
                     std::string toInsert;
                     toInsert.reserve(1ULL + indent.size());
                     toInsert.push_back('\n');

@@ -157,6 +157,63 @@ namespace rogue
             return MultiCommand{ Action::None, Operator::None, 1U, 0 };
         }
 
+        // 0. Bracketed Paste Mode (\033[200~ ... \033[201~)
+        if (sequence.starts_with("\033[200~"))
+        {
+            sequence.remove_prefix(6ULL);
+            m_inBracketedPaste = true;
+            resetState();
+            return MultiCommand{ Action::None, Operator::None, 1U, 0 };
+        }
+        if (sequence.starts_with("\033[201~"))
+        {
+            sequence.remove_prefix(6ULL);
+            m_inBracketedPaste = false;
+            return MultiCommand{ Action::None, Operator::None, 1U, 0 };
+        }
+
+        if (m_inBracketedPaste)
+        {
+            // Ignore pasted text outside Insert mode so it never executes accidental Normal/Visual commands
+            if (mode != Mode::Insert)
+            {
+                sequence.remove_prefix(1ULL);
+                return MultiCommand{ Action::None, Operator::None, 1U, 0 };
+            }
+
+            if (sequence.starts_with("\r\n"))
+            {
+                sequence.remove_prefix(2ULL);
+                return finalizeCommand(Action::InsertNewline, 0);
+            }
+            if (sequence.starts_with('\r') || sequence.starts_with('\n'))
+            {
+                sequence.remove_prefix(1ULL);
+                return finalizeCommand(Action::InsertNewline, 0);
+            }
+            if (sequence.starts_with('\t'))
+            {
+                sequence.remove_prefix(1ULL);
+                return finalizeCommand(Action::InsertChar, U'\t');
+            }
+
+            utf8proc_int32_t cp{ 0 };
+            const auto* ptr{ reinterpret_cast<const utf8proc_uint8_t*>(sequence.data()) };
+            const auto bytesRead{ utf8proc_iterate(ptr, static_cast<utf8proc_ssize_t>(sequence.size()), &cp) };
+            if (bytesRead <= 0)
+            {
+                sequence.remove_prefix(1ULL);
+                return MultiCommand{ Action::None, Operator::None, 1U, 0 };
+            }
+            sequence.remove_prefix(static_cast<size_t>(bytesRead));
+
+            if (cp >= 32 && cp != 127)
+            {
+                return finalizeCommand(Action::InsertChar, static_cast<char32_t>(cp));
+            }
+            return MultiCommand{ Action::None, Operator::None, 1U, 0 };
+        }
+
         // 1. Extended Keyboard Protocols (Kitty CSI-u & xterm modifyOtherKeys)
         KittyKey k{};
         size_t extConsumed{ 0ULL };

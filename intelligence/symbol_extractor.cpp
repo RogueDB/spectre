@@ -147,10 +147,26 @@ namespace rogue
                 case Language::Proto:
                     walkProtoNode(root, src, "", out);
                     break;
+                case Language::TypeScript:
+                	walkTsNode(root, src, "", out);
+                	break;
+                case Language::Markdown:
+                	walkMarkdownNode(root, src, "", out);
+                	break;
                 case Language::None:
                 default:
                     break;
             }
+        }
+    
+        [[nodiscard]] std::string extractTsTypeAnnotation(const TSNode typeNode, const std::string_view src)
+        {
+            std::string_view sv{ trimSv(nodeText(typeNode, src)) };
+            if (sv.starts_with(':'))
+            {
+                sv = trimSv(sv.substr(1ULL));
+            }
+            return std::string(sv);
         }
     } // namespace
 
@@ -1417,6 +1433,228 @@ namespace rogue
     }
 
     // =========================================================================
+    // TypeScript Extractor
+    // =========================================================================
+
+    void walkTsNode(
+        const TSNode node,
+        const std::string_view src,
+        const std::string& currentOwner,
+        FileSymbols& out)
+    {
+        if (ts_node_is_null(node)) return;
+        const std::string_view kind{ ts_node_type(node) };
+
+        if (kind == "import_statement")
+        {
+            pushImport(out, stripDelimiters(nodeText(ts_node_child_by_field_name(node, "source", 6U), src)));
+            return;
+        }
+
+        if (kind == "internal_module" || kind == "module")
+        {
+            const TSNode nameNode{ ts_node_child_by_field_name(node, "name", 4U) };
+            const std::string nsName{ stripDelimiters(nodeText(nameNode, src)) };
+            if (!nsName.empty())
+            {
+                pushSymbol(out, nameNode, node, src, nsName, SymbolKind::Namespace, currentOwner, "", false);
+            }
+            walkTsNode(ts_node_child_by_field_name(node, "body", 4U), src, currentOwner, out);
+            return;
+        }
+
+        if (kind == "class_declaration" || kind == "abstract_class_declaration" || kind == "class")
+        {
+            const TSNode nameNode{ ts_node_child_by_field_name(node, "name", 4U) };
+            const std::string className{ trimSv(nodeText(nameNode, src)) };
+            if (!className.empty())
+            {
+                pushSymbol(out, nameNode, node, src, className, SymbolKind::ClassOrStruct, currentOwner, "", false);
+
+                if (const TSNode heritage{ findFirstNamedChildOfType(node, "class_heritage") }; !ts_node_is_null(heritage))
+                {
+                    const uint32_t hc{ ts_node_named_child_count(heritage) };
+                    for (uint32_t i{ 0U }; i < hc; ++i)
+                    {
+                        const TSNode clause{ ts_node_named_child(heritage, i) };
+                        const std::string_view ck{ ts_node_type(clause) };
+                        if (ck == "extends_clause" || ck == "implements_clause")
+                        {
+                            appendTypeListInheritance(out, className, clause, src);
+                        }
+                    }
+                }
+            }
+            walkTsNode(ts_node_child_by_field_name(node, "body", 4U), src, className.empty() ? currentOwner : className, out);
+            return;
+        }
+
+        if (kind == "interface_declaration")
+        {
+            const TSNode nameNode{ ts_node_child_by_field_name(node, "name", 4U) };
+            const std::string ifaceName{ trimSv(nodeText(nameNode, src)) };
+            if (!ifaceName.empty())
+            {
+                pushSymbol(out, nameNode, node, src, ifaceName, SymbolKind::ClassOrStruct, currentOwner, "", false);
+                appendTypeListInheritance(out, ifaceName, findFirstNamedChildOfType(node, "extends_type_clause"), src);
+            }
+            walkTsNode(ts_node_child_by_field_name(node, "body", 4U), src, ifaceName.empty() ? currentOwner : ifaceName, out);
+            return;
+        }
+
+        if (kind == "type_alias_declaration")
+        {
+            const TSNode nameNode{ ts_node_child_by_field_name(node, "name", 4U) };
+            const TSNode valueNode{ ts_node_child_by_field_name(node, "value", 5U) };
+            pushSymbol(out, nameNode, node, src, std::string(trimSv(nodeText(nameNode, src))),
+                       SymbolKind::ClassOrStruct, currentOwner, std::string(trimSv(nodeText(valueNode, src))), false);
+            return;
+        }
+
+        if (kind == "enum_declaration")
+        {
+            const TSNode nameNode{ ts_node_child_by_field_name(node, "name", 4U) };
+            const std::string enumName{ trimSv(nodeText(nameNode, src)) };
+            if (!enumName.empty())
+            {
+                pushSymbol(out, nameNode, node, src, enumName, SymbolKind::ClassOrStruct, currentOwner, "", false);
+            }
+
+            if (const TSNode body{ ts_node_child_by_field_name(node, "body", 4U) }; !ts_node_is_null(body))
+            {
+                const std::string evOwner{ enumName.empty() ? currentOwner : enumName };
+                const uint32_t cc{ ts_node_named_child_count(body) };
+                for (uint32_t i{ 0U }; i < cc; ++i)
+                {
+                    const TSNode member{ ts_node_named_child(body, i) };
+                    const std::string_view mk{ ts_node_type(member) };
+                    if (mk == "enum_assignment")
+                    {
+                        const TSNode mName{ ts_node_child_by_field_name(member, "name", 4U) };
+                        pushSymbol(out, mName, member, src, std::string(trimSv(nodeText(mName, src))),
+                                   SymbolKind::EnumConstant, evOwner, "", false);
+                    }
+                    else if (mk == "property_identifier")
+                    {
+                        pushSymbol(out, member, member, src, std::string(trimSv(nodeText(member, src))),
+                                   SymbolKind::EnumConstant, evOwner, "", false);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (kind == "method_definition" || kind == "method_signature" || kind == "abstract_method_signature")
+        {
+            const TSNode nameNode{ ts_node_child_by_field_name(node, "name", 4U) };
+            const TSNode retNode{ ts_node_child_by_field_name(node, "return_type", 11U) };
+            pushSymbol(out, nameNode, node, src, std::string(trimSv(nodeText(nameNode, src))),
+                       SymbolKind::MemberFunction, currentOwner, extractTsTypeAnnotation(retNode, src),
+                       kind == "method_definition");
+            return;
+        }
+
+        if (kind == "public_field_definition" || kind == "property_signature")
+        {
+            const TSNode nameNode{ ts_node_child_by_field_name(node, "name", 4U) };
+            const TSNode typeNode{ ts_node_child_by_field_name(node, "type", 4U) };
+            pushSymbol(out, nameNode, node, src, std::string(trimSv(nodeText(nameNode, src))),
+                       SymbolKind::MemberVariable, currentOwner, extractTsTypeAnnotation(typeNode, src), false);
+            return;
+        }
+
+        if (kind == "function_declaration" || kind == "function_signature")
+        {
+            const TSNode nameNode{ ts_node_child_by_field_name(node, "name", 4U) };
+            const TSNode retNode{ ts_node_child_by_field_name(node, "return_type", 11U) };
+            pushSymbol(out, nameNode, node, src, std::string(trimSv(nodeText(nameNode, src))),
+                       SymbolKind::Function, currentOwner, extractTsTypeAnnotation(retNode, src),
+                       kind == "function_declaration");
+            return;
+        }
+
+        if (kind == "variable_declarator")
+        {
+            const TSNode nameNode{ ts_node_child_by_field_name(node, "name", 4U) };
+            const TSNode valueNode{ ts_node_child_by_field_name(node, "value", 5U) };
+            if (isNodeType(valueNode, "arrow_function") || isNodeType(valueNode, "function_expression"))
+            {
+                const TSNode retNode{ ts_node_child_by_field_name(valueNode, "return_type", 11U) };
+                pushSymbol(out, nameNode, node, src, std::string(trimSv(nodeText(nameNode, src))),
+                           SymbolKind::Function, currentOwner, extractTsTypeAnnotation(retNode, src), true);
+                return;
+            }
+            if (isNodeType(valueNode, "call_expression") &&
+                trimSv(nodeText(ts_node_child_by_field_name(valueNode, "function", 8U), src)) == "require")
+            {
+                if (const TSNode args{ ts_node_child_by_field_name(valueNode, "arguments", 9U) };
+                    !ts_node_is_null(args) && ts_node_named_child_count(args) > 0U)
+                {
+                    if (const TSNode firstArg{ ts_node_named_child(args, 0U) }; isNodeType(firstArg, "string"))
+                    {
+                        pushImport(out, stripDelimiters(nodeText(firstArg, src)));
+                    }
+                }
+                return;
+            }
+        }
+
+        const uint32_t childCount{ ts_node_named_child_count(node) };
+        for (uint32_t i{ 0U }; i < childCount; ++i)
+        {
+            walkTsNode(ts_node_named_child(node, i), src, currentOwner, out);
+        }
+    }
+
+    // =========================================================================
+    // Markdown Extractor
+    // =========================================================================
+
+    void walkMarkdownNode(
+        const TSNode node,
+        const std::string_view src,
+        const std::string& currentOwner,
+        FileSymbols& out)
+    {
+        if (ts_node_is_null(node)) return;
+        const std::string_view kind{ ts_node_type(node) };
+
+        if (kind == "atx_heading" || kind == "setext_heading")
+        {
+            const TSNode contentNode{ ts_node_child_by_field_name(node, "heading_content", 15U) };
+            if (const std::string title{ trimSv(nodeText(contentNode, src)) }; !title.empty())
+            {
+                pushSymbol(out, contentNode, node, src, title, SymbolKind::Namespace, currentOwner, "", false);
+            }
+            return;
+        }
+
+        if (kind == "link_reference_definition")
+        {
+            const TSNode labelNode{ findFirstNamedChildOfType(node, "link_label") };
+            const TSNode destNode{ findFirstNamedChildOfType(node, "link_destination") };
+            std::string_view labelSv{ trimSv(nodeText(labelNode, src)) };
+            if (labelSv.size() >= 2ULL && labelSv.front() == '[' && labelSv.back() == ']')
+            {
+                labelSv.remove_prefix(1ULL);
+                labelSv.remove_suffix(1ULL);
+            }
+            if (!labelSv.empty())
+            {
+                pushSymbol(out, labelNode, node, src, std::string(trimSv(labelSv)),
+                           SymbolKind::EnumConstant, currentOwner, std::string(trimSv(nodeText(destNode, src))), false);
+            }
+            return;
+        }
+
+        const uint32_t childCount{ ts_node_named_child_count(node) };
+        for (uint32_t i{ 0U }; i < childCount; ++i)
+        {
+            walkMarkdownNode(ts_node_named_child(node, i), src, currentOwner, out);
+        }
+    }
+
+    // =========================================================================
     // SymbolExtractor
     // =========================================================================
 
@@ -1438,6 +1676,8 @@ namespace rogue
             case Language::CSharp:     return tree_sitter_c_sharp();
             case Language::Python:     return tree_sitter_python();
             case Language::Proto:      return tree_sitter_proto();
+            case Language::TypeScript: return tree_sitter_typescript();
+            case Language::Markdown:   return tree_sitter_markdown();
             case Language::None:
             default:                   return nullptr;
         }

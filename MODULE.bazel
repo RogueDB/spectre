@@ -103,6 +103,22 @@ git_repository(
     build_file = "//third_party:tree_sitter_proto.BUILD",
 )
 
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "tree_sitter_typescript",
+    urls = ["https://github.com/tree-sitter/tree-sitter-typescript/archive/refs/tags/v0.23.2.tar.gz"],
+    strip_prefix = "tree-sitter-typescript-0.23.2",
+    build_file = "//third_party:tree_sitter_typescript.BUILD",
+)
+
+http_archive(
+    name = "tree_sitter_markdown",
+    urls = ["https://github.com/tree-sitter-grammars/tree-sitter-markdown/archive/refs/tags/v0.5.3.tar.gz"],
+    strip_prefix = "tree-sitter-markdown-0.5.3",
+    build_file = "//third_party:tree_sitter_markdown.BUILD",
+)
+
 # --- vllm.cpp (LocalAI inference engine) ---
 git_repository(
     name = "vllm_cpp",

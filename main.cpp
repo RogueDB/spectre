@@ -1,7 +1,9 @@
+#include <algorithm>
 #include <array>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <string>
 #include <string_view>
 
 #ifdef _WIN32
@@ -11,9 +13,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <atomic>
 #include <fcntl.h>
 #include <io.h>
 #include <stdio.h>
+#include <thread>
 #include <windows.h>
 #else
 #include <poll.h>
@@ -121,7 +125,7 @@ namespace
             return 0ULL;
         }
 
-        std::array<INPUT_RECORD, 64> records{};
+        std::array<INPUT_RECORD, 1024> records{};
         const DWORD toRead{ (pending < records.size()) ? pending : static_cast<DWORD>(records.size()) };
         DWORD eventsRead{ 0 };
         if (!ReadConsoleInputW(hIn, records.data(), toRead, &eventsRead) || eventsRead == 0)
@@ -226,6 +230,109 @@ namespace
 #endif
     }
 
+#ifdef _WIN32
+    struct WinCapsEscSwap
+    {
+        static inline std::atomic<HWND> s_targetWindow{ nullptr };
+        static inline HHOOK s_hook{ nullptr };
+        DWORD m_threadId{ 0 };
+        std::thread m_thread{};
+
+        static void sendKey(const WORD vk, const bool keyUp) noexcept
+        {
+            INPUT in{};
+            in.type = INPUT_KEYBOARD;
+            in.ki.wVk = vk;
+            in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+            in.ki.dwFlags = keyUp ? KEYEVENTF_KEYUP : 0;
+            SendInput(1, &in, sizeof(INPUT));
+        }
+
+        static LRESULT CALLBACK hookProc(const int code, const WPARAM wParam, const LPARAM lParam) noexcept
+        {
+            if (code == HC_ACTION)
+            {
+                const auto* kb{ reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam) };
+                const bool isInjected{ (kb->flags & LLKHF_INJECTED) != 0 };
+                const HWND target{ s_targetWindow.load(std::memory_order_relaxed) };
+
+                if (!isInjected && target != nullptr && GetForegroundWindow() == target)
+                {
+                    const bool isKeyDown{ wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN };
+                    const bool isKeyUp{ wParam == WM_KEYUP || wParam == WM_SYSKEYUP };
+
+                    if (isKeyDown || isKeyUp)
+                    {
+                        if (kb->vkCode == VK_CAPITAL)
+                        {
+                            sendKey(VK_ESCAPE, isKeyUp);
+                            return 1; // Suppress OS Caps Lock toggle
+                        }
+                        if (kb->vkCode == VK_ESCAPE)
+                        {
+                            sendKey(VK_CAPITAL, isKeyUp);
+                            return 1;
+                        }
+                    }
+                }
+            }
+            return CallNextHookEx(s_hook, code, wParam, lParam);
+        }
+
+        void start() noexcept
+        {
+            if (m_thread.joinable()) return;
+
+            const HWND fg{ GetForegroundWindow() };
+            s_targetWindow.store(fg ? fg : GetConsoleWindow(), std::memory_order_relaxed);
+
+            try
+            {
+                std::atomic<DWORD> readyThreadId{ 0 };
+                m_thread = std::thread([&readyThreadId]() {
+                    MSG msg{};
+                    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+                    s_hook = SetWindowsHookExW(WH_KEYBOARD_LL, hookProc, GetModuleHandleW(nullptr), 0);
+                    readyThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+
+                    if (!s_hook) return;
+                    while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+                    {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    UnhookWindowsHookEx(s_hook);
+                    s_hook = nullptr;
+                });
+
+                while ((m_threadId = readyThreadId.load(std::memory_order_acquire)) == 0)
+                {
+                    Sleep(1);
+                }
+            }
+            catch (...)
+            {
+                s_targetWindow.store(nullptr, std::memory_order_relaxed);
+                m_threadId = 0;
+            }
+        }
+
+        void stop() noexcept
+        {
+            s_targetWindow.store(nullptr, std::memory_order_relaxed);
+            if (m_threadId != 0)
+            {
+                PostThreadMessageW(m_threadId, WM_QUIT, 0, 0);
+                m_threadId = 0;
+            }
+            if (m_thread.joinable())
+            {
+                m_thread.join();
+            }
+        }
+    };
+#endif
+
     struct TerminalGuard
     {
 #ifdef _WIN32
@@ -237,6 +344,7 @@ namespace
         DWORD originalOutMode{ 0 };
         UINT originalInCP{ 0 };
         UINT originalOutCP{ 0 };
+        WinCapsEscSwap capsEscSwap{};
 #else
         termios originalTermios{};
 #endif
@@ -246,10 +354,12 @@ namespace
             "\033[?1049h"
             "\033[?25l"
             "\033[>1u"
+            "\033[?2004h"
         };
 
         static constexpr std::string_view kExitSeq{
             "\033[0m"
+            "\033[?2004l"
             "\033[<u"
             "\033[?25h"
             "\033[?1049l"
@@ -339,6 +449,7 @@ namespace
             }
 
             SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
+            capsEscSwap.start();
 #else
             tcgetattr(STDIN_FILENO, &originalTermios);
             termios raw{ originalTermios };
@@ -364,6 +475,8 @@ namespace
             writeRawStdout(kExitSeq);
 
 #ifdef _WIN32
+            capsEscSwap.stop();
+
             HANDLE hIn{ (conIn != INVALID_HANDLE_VALUE) ? conIn : origStdIn };
             HANDLE hOut{ (conOut != INVALID_HANDLE_VALUE) ? conOut : origStdOut };
 
@@ -402,6 +515,52 @@ namespace
             restore();
         }
     };
+
+    void bulkInsertPasteChunk(rogue::Compositor& compositor, const std::string_view rawChunk)
+    {
+        if (rawChunk.empty()) return;
+
+        rogue::Workspace& ws{ compositor.getActiveWorkspace() };
+        if (!ws.getLease().canUserEdit())
+        {
+            ws.requestUserControl();
+            return;
+        }
+
+        rogue::Window& win{ ws.getActiveWindow() };
+        rogue::Buffer& buf{ win.getDocument() };
+
+        if (ws.isCompletionPopupActive()) ws.dismissCompletionPopup();
+        if (!ws.m_pendingEdit.m_active || ws.m_pendingEdit.m_buffer != &buf)
+        {
+            ws.beginEditCapture(buf, static_cast<uint32_t>(win.m_cursorIndex), { 'i' });
+        }
+
+        std::string normalized;
+        normalized.reserve(rawChunk.size());
+        for (size_t i{ 0ULL }; i < rawChunk.size(); ++i)
+        {
+            const unsigned char ch{ static_cast<unsigned char>(rawChunk[i]) };
+            if (ch == '\r')
+            {
+                normalized.push_back('\n');
+                if ((i + 1ULL) < rawChunk.size() && rawChunk[i + 1ULL] == '\n') ++i;
+            }
+            else if (ch == '\n' || ch == '\t' || ch >= 0x20U)
+            {
+                if (ch != 0x7FU) normalized.push_back(static_cast<char>(ch));
+            }
+        }
+
+        if (normalized.empty()) return;
+
+        const size_t pos{ std::min(win.m_cursorIndex, buf.m_data.logicalSize()) };
+        buf.m_data.moveCursor(pos);
+        buf.m_data.insert(normalized);
+        win.m_cursorIndex = pos + normalized.size();
+        buf.m_data.moveCursor(win.m_cursorIndex);
+        buf.markModified();
+    }
 }
 
 int main()
@@ -442,7 +601,8 @@ int main()
     compositor.compositeAndPresent();
 
     bool running{ true };
-    std::array<char, 256> inputBuffer{};
+    std::array<char, 4096> inputBuffer{};
+    std::string pendingInput{};
 
     while (running)
     {
@@ -467,11 +627,63 @@ int main()
         const size_t bytesRead{ readTerminalBytes(inputBuffer.data(), inputBuffer.size(), 16) };
         if (bytesRead > 0ULL)
         {
-            std::string_view sequence{ inputBuffer.data(), bytesRead };
+            pendingInput.append(inputBuffer.data(), bytesRead);
+            std::string_view sequence{ pendingInput };
             rogue::User& user{ compositor.getUser() };
 
             while (!sequence.empty() && running)
             {
+                // If a read chunk ends mid-way through "\033[200~" or "\033[201~", wait for the next read
+                if (sequence.size() < 6ULL && sequence[0] == '\x1B')
+                {
+                    constexpr std::string_view kPasteStart{ "\033[200~" };
+                    constexpr std::string_view kPasteEnd{ "\033[201~" };
+                    if (kPasteStart.starts_with(sequence) || kPasteEnd.starts_with(sequence))
+                    {
+                        break;
+                    }
+                }
+
+                // Fast path: bulk-insert bracketed paste chunks directly into the active buffer
+                if (user.m_input.isInBracketedPaste() &&
+                    user.m_mode == rogue::Mode::Insert &&
+                    !compositor.getActiveWorkspace().getActiveWindow().hasMultipleCursors())
+                {
+                    constexpr std::string_view kPasteEnd{ "\033[201~" };
+                    const size_t endPos{ sequence.find(kPasteEnd) };
+                    if (endPos != std::string_view::npos)
+                    {
+                        if (endPos > 0ULL)
+                        {
+                            bulkInsertPasteChunk(compositor, sequence.substr(0ULL, endPos));
+                            sequence.remove_prefix(endPos);
+                        }
+                        // Fall through to user.m_input.parse() below so it consumes "\033[201~"
+                        // and clears m_inBracketedPaste.
+                    }
+                    else
+                    {
+                        // Keep a trailing partial "\033[201~" prefix in pendingInput for the next read
+                        size_t safeLen{ sequence.size() };
+                        const size_t tailCheck{ std::min<size_t>(sequence.size(), kPasteEnd.size() - 1ULL) };
+                        for (size_t k{ tailCheck }; k > 0ULL; --k)
+                        {
+                            if (kPasteEnd.starts_with(sequence.substr(sequence.size() - k)))
+                            {
+                                safeLen = sequence.size() - k;
+                                break;
+                            }
+                        }
+
+                        if (safeLen > 0ULL)
+                        {
+                            bulkInsertPasteChunk(compositor, sequence.substr(0ULL, safeLen));
+                            sequence.remove_prefix(safeLen);
+                        }
+                        break;
+                    }
+                }
+
                 rogue::Mode effectiveMode{ user.m_mode };
                 if (user.m_mode == rogue::Mode::Menu)
                 {
@@ -520,6 +732,8 @@ int main()
                     sequence.remove_prefix(1ULL);
                 }
             }
+
+            pendingInput.assign(sequence.data(), sequence.size());
         }
 
         rogue::Workspace& activeWorkspace{ compositor.getActiveWorkspace() };
@@ -538,9 +752,12 @@ int main()
             }
         }
 
-        session.tickAutosave(compositor);
-        activeWorkspace.renderWindows();
-        compositor.compositeAndPresent();
+        if (!compositor.getUser().m_input.isInBracketedPaste())
+        {
+            session.tickAutosave(compositor);
+            activeWorkspace.renderWindows();
+            compositor.compositeAndPresent();
+        }
     }
 
     for (const auto& wsPtr : compositor.m_workspaces)

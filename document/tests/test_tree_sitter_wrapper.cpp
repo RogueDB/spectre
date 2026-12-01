@@ -425,3 +425,129 @@ TEST_F(TreeSitterWrapperTest, ProtoHighlightingPalette)
     expectStyle(offsetOf(code, "Lookup"), rogue::SYNTAX_FUNCTION);
     expectStyle(offsetOf(code, "returns"), rogue::SYNTAX_KEYWORD, true, false);
 }
+
+TEST_F(TreeSitterWrapperTest, TypeScriptQueryCompilesAndHighlights)
+{
+    rogue::TreeSitterAdapter adapter;
+    ASSERT_TRUE(adapter.initializeLanguage(tree_sitter_typescript(), rogue::kTsHighlightQuery));
+
+    rogue::Buffer buf;
+    buf.setFilePath("sample.ts");
+    ASSERT_EQ(buf.m_language, rogue::Language::TypeScript);
+
+    constexpr std::string_view kTsCode{
+        "// comment\n"
+        "export interface Item {\n"
+        "    readonly id: number;\n"
+        "    label?: string;\n"
+        "}\n"
+        "export class Store implements Item {\n"
+        "    id: number = 42;\n"
+        "    run(flag: boolean): void {\n"
+        "        const msg = \"hello\\n\";\n"
+        "        if (flag) { this.fetch(msg); }\n"
+        "    }\n"
+        "    fetch(s: string): void {}\n"
+        "}\n"
+    };
+
+    buf.m_data.insert(kTsCode);
+    adapter.parse(buf);
+    adapter.applyHighlighting(buf);
+
+    ASSERT_FALSE(buf.m_foreground.empty());
+    ASSERT_FALSE(buf.m_foregroundOffset.empty());
+
+    // Comment at byte 0
+    EXPECT_EQ(buf.getForeground(0U), rogue::SYNTAX_COMMENT);
+    EXPECT_TRUE(buf.isItalic(0U));
+
+    // "export" keyword.storage
+    const size_t exportPos{ kTsCode.find("export") };
+    ASSERT_NE(exportPos, std::string_view::npos);
+    EXPECT_EQ(buf.getForeground(static_cast<uint32_t>(exportPos)), rogue::SYNTAX_STORAGE);
+    EXPECT_TRUE(buf.isBold(static_cast<uint32_t>(exportPos)));
+
+    // "number" predefined_type
+    const size_t numberPos{ kTsCode.find("number") };
+    ASSERT_NE(numberPos, std::string_view::npos);
+    EXPECT_EQ(buf.getForeground(static_cast<uint32_t>(numberPos)), rogue::SYNTAX_TYPE_BUILTIN);
+
+    // "42" number literal
+    const size_t litPos{ kTsCode.find("42") };
+    ASSERT_NE(litPos, std::string_view::npos);
+    EXPECT_EQ(buf.getForeground(static_cast<uint32_t>(litPos)), rogue::SYNTAX_CONSTANT);
+}
+
+TEST_F(TreeSitterWrapperTest, MarkdownQueryCompilesAndHighlights)
+{
+    rogue::TreeSitterAdapter adapter;
+    ASSERT_TRUE(adapter.initializeLanguage(tree_sitter_markdown(), rogue::kMarkdownHighlightQuery));
+
+    rogue::Buffer buf;
+    buf.setFilePath("todo.md");
+    ASSERT_EQ(buf.m_language, rogue::Language::Markdown);
+
+    constexpr std::string_view kMdCode{
+        "# Todo List\n\n"
+        "- [x] Fix clipboard\n"
+        "- [ ] Add markdown tests\n\n"
+        "> Quoted note\n\n"
+        "```cpp\n"
+        "int main() { return 0; }\n"
+        "```\n\n"
+        "[ref]: https://example.com \"Title\"\n"
+    };
+
+    buf.m_data.insert(kMdCode);
+    adapter.parse(buf);
+    adapter.applyHighlighting(buf);
+
+    ASSERT_FALSE(buf.m_foreground.empty());
+    ASSERT_FALSE(buf.m_foregroundOffset.empty());
+
+    // ATX heading marker '#'
+    EXPECT_EQ(buf.getForeground(0U), rogue::SYNTAX_KEYWORD);
+    EXPECT_TRUE(buf.isBold(0U));
+
+    // Heading content "Todo List"
+    const size_t titlePos{ kMdCode.find("Todo List") };
+    ASSERT_NE(titlePos, std::string_view::npos);
+    EXPECT_EQ(buf.getForeground(static_cast<uint32_t>(titlePos)), rogue::SYNTAX_TYPE);
+
+    // Checked task list marker "[x]"
+    const size_t checkedPos{ kMdCode.find("[x]") };
+    ASSERT_NE(checkedPos, std::string_view::npos);
+    EXPECT_EQ(buf.getForeground(static_cast<uint32_t>(checkedPos)), rogue::SYNTAX_CONSTANT);
+
+    // Blockquote marker '>'
+    const size_t quotePos{ kMdCode.find("> Quoted") };
+    ASSERT_NE(quotePos, std::string_view::npos);
+    EXPECT_EQ(buf.getForeground(static_cast<uint32_t>(quotePos)), rogue::SYNTAX_COMMENT);
+
+    // Fenced code language "cpp"
+    const size_t langPos{ kMdCode.find("cpp") };
+    ASSERT_NE(langPos, std::string_view::npos);
+    EXPECT_EQ(buf.getForeground(static_cast<uint32_t>(langPos)), rogue::SYNTAX_NAMESPACE);
+}
+
+TEST_F(TreeSitterWrapperTest, MarkdownEmptyAndSplitGapBufferSafe)
+{
+    rogue::TreeSitterAdapter adapter;
+    ASSERT_TRUE(adapter.initializeLanguage(tree_sitter_markdown(), rogue::kMarkdownHighlightQuery));
+
+    rogue::Buffer buf;
+    buf.setFilePath("todo.md");
+
+    // Empty file
+    adapter.parse(buf);
+    adapter.applyHighlighting(buf);
+    EXPECT_TRUE(buf.m_foreground.empty());
+
+    // Non-empty file with gap moved to the middle
+    buf.m_data.insert("# Heading\n- [ ] item 1\n- [x] item 2\n");
+    buf.m_data.moveCursor(10ULL);
+    adapter.parse(buf);
+    adapter.applyHighlighting(buf);
+    EXPECT_FALSE(buf.m_foreground.empty());
+}

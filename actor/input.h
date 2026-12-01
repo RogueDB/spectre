@@ -188,6 +188,7 @@ namespace rogue
         [[nodiscard]] MultiCommand parse(std::string_view& sequence, Mode mode) noexcept;
         void resetState() noexcept;
         [[nodiscard]] InputState getState() const noexcept { return m_state; }
+        [[nodiscard]] bool isInBracketedPaste() const noexcept { return m_inBracketedPaste; }
 
     private:
         InputState m_state{ InputState::Idle };
@@ -195,6 +196,7 @@ namespace rogue
         uint32_t m_operatorCount{ 0U };
         uint32_t m_numericPrefix{ 0U };
         bool m_hasNumericPrefix{ false };
+        bool m_inBracketedPaste{ false };
 
         [[nodiscard]] MultiCommand finalizeCommand(Action action, char32_t targetChar) noexcept;
     };

@@ -26,6 +26,8 @@ cc_library(
         "@tree_sitter_python//:tree_sitter_python",
         "@tree_sitter_rust//:tree_sitter_rust",
         "@tree_sitter_proto//:tree_sitter_proto",
+        "@tree_sitter_typescript//:tree_sitter_typescript",
+        "@tree_sitter_markdown//:tree_sitter_markdown",
     ],
 )
 
