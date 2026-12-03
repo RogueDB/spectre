@@ -455,31 +455,40 @@ namespace rogue
             return std::nullopt;
         }
 
-        const auto replayedCurrent{ materializeNode(sub->m_currentNodeId) };
-        if (!replayedCurrent.has_value())
+        if (sub->m_cachedNodeId != sub->m_currentNodeId || sub->m_cachedNodeId == 0ULL)
         {
-            reanchorFile(fileKey, currentBufferText);
-            return std::nullopt;
+            const auto replayedCurrent{ materializeNode(sub->m_currentNodeId) };
+            if (!replayedCurrent.has_value())
+            {
+                reanchorFile(fileKey, currentBufferText);
+                return std::nullopt;
+            }
+            sub->m_cachedNodeId = sub->m_currentNodeId;
+            sub->m_cachedText = *replayedCurrent;
         }
 
         std::optional<uint64_t> createdId{ std::nullopt };
 
-        // 1. Replay actions to end state and compare against active buffer text
-        if (*replayedCurrent != currentBufferText)
+        // 1. Compare cached current-node text against active buffer text
+        if (sub->m_cachedText != currentBufferText)
         {
-            if (const auto existing{ findExternalChildMatching(sub->m_currentNodeId, *replayedCurrent, currentBufferText) };
+            if (const auto existing{ findExternalChildMatching(sub->m_currentNodeId, sub->m_cachedText, currentBufferText) };
                 existing.has_value())
             {
                 m_preferredChild[sub->m_currentNodeId] = *existing;
                 sub->m_currentNodeId = *existing;
                 sub->m_redoStack.clear();
+                sub->m_cachedNodeId = *existing;
+                sub->m_cachedText.assign(currentBufferText);
             }
             else
             {
-                Change extDiff{ computeDiffChange(*replayedCurrent, currentBufferText, std::nullopt, true) };
+                Change extDiff{ computeDiffChange(sub->m_cachedText, currentBufferText, std::nullopt, true) };
                 const uint64_t newId{ appendNodeWithEdge(sub->m_currentNodeId, std::move(extDiff), sub->m_currentNodeId, true) };
                 sub->m_currentNodeId = newId;
                 sub->m_redoStack.clear();
+                sub->m_cachedNodeId = newId;
+                sub->m_cachedText.assign(currentBufferText);
                 createdId = newId;
             }
         }
@@ -600,6 +609,199 @@ namespace rogue
         return newId;
     }
 
+	void HistoryGraph::pruneHistory(const HistoryPruneLimits& limits)
+    {
+        if (m_files.empty() || m_nodes.size() <= 1ULL) return;
+
+        constexpr size_t kPerNodeOverheadBytes{ 48ULL };
+        auto nodeByteCost = [&](const uint64_t id) noexcept -> size_t
+        {
+            return (id < m_nodes.size()) ? (m_nodes[id].m_replacement.size() + kPerNodeOverheadBytes) : 0ULL;
+        };
+
+        struct PlannedFile
+        {
+            std::string m_fileKey{};
+            StateHash m_baseHash{};
+            uint64_t m_lastActivityId{ 0ULL };
+            bool m_isActiveFile{ false };
+            bool m_squashed{ false };
+            bool m_dropped{ false };
+            std::vector<uint64_t> m_spineIds{}; // excludes fileRootId
+            std::optional<Change> m_snapshotDelta{};
+            std::string m_currentText{};
+            bool m_hasCurrentText{ false };
+            size_t m_bytes{ 0ULL };
+        };
+
+        std::vector<PlannedFile> plans{};
+        plans.reserve(m_files.size());
+
+        auto squashPlan = [&](PlannedFile& plan, const FileSubtreeState& sub) -> bool
+        {
+            if (plan.m_squashed) return false;
+
+            std::optional<std::string> currentText{};
+            if (sub.m_cachedNodeId == sub.m_currentNodeId && sub.m_cachedNodeId != 0ULL)
+            {
+                currentText = sub.m_cachedText;
+            }
+            else
+            {
+                currentText = materializeNode(sub.m_currentNodeId);
+            }
+            if (!currentText.has_value()) return false;
+
+            const std::string baseText{ resolveBaseText(plan.m_fileKey).value_or(std::string{}) };
+            plan.m_spineIds.clear();
+            plan.m_squashed = true;
+            plan.m_currentText = *currentText;
+            plan.m_hasCurrentText = true;
+
+            if (*currentText != baseText)
+            {
+                Change snap{ computeDiffChange(baseText, *currentText, std::nullopt, false) };
+                plan.m_bytes = snap.m_replacement.size() + kPerNodeOverheadBytes;
+                plan.m_snapshotDelta = std::move(snap);
+            }
+            else
+            {
+                plan.m_snapshotDelta.reset();
+                plan.m_bytes = 0ULL;
+            }
+            return true;
+        };
+
+        size_t totalRepoBytes{ 0ULL };
+        bool anyChangeNeeded{ false };
+
+        // 1. Collect active spine per file (implicitly trims all dead branches)
+        for (const auto& [fileKey, sub] : m_files)
+        {
+            PlannedFile plan{};
+            plan.m_fileKey = fileKey;
+            plan.m_baseHash = sub.m_baseHash;
+            plan.m_lastActivityId = sub.m_currentNodeId;
+            plan.m_isActiveFile = (fileKey == m_activeFile);
+
+            const auto lineage{ lineageToNode(sub.m_currentNodeId) };
+            if (lineage.size() > 1ULL)
+            {
+                plan.m_spineIds.assign(lineage.begin() + 1, lineage.end());
+                for (const uint64_t id : plan.m_spineIds)
+                {
+                    plan.m_bytes += nodeByteCost(id);
+                }
+            }
+
+            if (sub.m_cachedNodeId == sub.m_currentNodeId && sub.m_cachedNodeId != 0ULL)
+            {
+                plan.m_currentText = sub.m_cachedText;
+                plan.m_hasCurrentText = true;
+            }
+
+            // 2. Per-file snapshot cap (100 nodes or 25KB)
+            if (plan.m_spineIds.size() > limits.m_maxNodesPerFile || plan.m_bytes > limits.m_maxBytesPerFile)
+            {
+                if (squashPlan(plan, sub)) anyChangeNeeded = true;
+            }
+
+            totalRepoBytes += plan.m_bytes + kPerNodeOverheadBytes;
+            plans.push_back(std::move(plan));
+        }
+
+        // Check if dead branches exist even when all spines are under per-file limits
+        size_t keptNodeCount{ 1ULL }; // global root
+        for (const PlannedFile& p : plans)
+        {
+            keptNodeCount += 1ULL + (p.m_squashed ? (p.m_snapshotDelta.has_value() ? 1ULL : 0ULL) : p.m_spineIds.size());
+        }
+        if (keptNodeCount < m_nodes.size()) anyChangeNeeded = true;
+
+        // 3. Repo-level pruning (500KB): squash oldest files first, then drop oldest non-active files
+        if (totalRepoBytes > limits.m_maxRepoBytes)
+        {
+            anyChangeNeeded = true;
+            std::vector<size_t> order(plans.size());
+            for (size_t i{ 0ULL }; i < plans.size(); ++i) order[i] = i;
+
+            std::sort(order.begin(), order.end(), [&](const size_t a, const size_t b) noexcept {
+                if (plans[a].m_isActiveFile != plans[b].m_isActiveFile) return !plans[a].m_isActiveFile;
+                return plans[a].m_lastActivityId < plans[b].m_lastActivityId;
+            });
+
+            // Pass A: squash remaining multi-node files
+            for (const size_t idx : order)
+            {
+                if (totalRepoBytes <= limits.m_maxRepoBytes) break;
+                PlannedFile& plan{ plans[idx] };
+                if (plan.m_squashed || plan.m_spineIds.size() <= 1ULL) continue;
+
+                const size_t oldBytes{ plan.m_bytes };
+                if (squashPlan(plan, m_files.at(plan.m_fileKey)))
+                {
+                    totalRepoBytes = (totalRepoBytes > oldBytes) ? (totalRepoBytes - oldBytes + plan.m_bytes) : plan.m_bytes;
+                }
+            }
+
+            // Pass B: drop oldest non-active files if still over 500KB
+            for (const size_t idx : order)
+            {
+                if (totalRepoBytes <= limits.m_maxRepoBytes) break;
+                PlannedFile& plan{ plans[idx] };
+                if (plan.m_isActiveFile) continue;
+
+                const size_t freed{ plan.m_bytes + kPerNodeOverheadBytes };
+                totalRepoBytes = (totalRepoBytes > freed) ? (totalRepoBytes - freed) : 0ULL;
+                plan.m_dropped = true;
+            }
+        }
+
+        if (!anyChangeNeeded) return;
+
+        // 4. Rebuild compacted graph densely
+        HistoryGraph rebuilt{ m_baseCommitId, m_baseResolver };
+        rebuilt.m_activeFile = m_activeFile;
+
+        for (PlannedFile& plan : plans)
+        {
+            if (plan.m_dropped) continue;
+
+            const uint64_t newRootId{ rebuilt.appendNodeWithEdge(kGlobalCommitRootId, Change{}, kNoHistoryNode) };
+            rebuilt.m_fileRootToKey[newRootId] = plan.m_fileKey;
+
+            uint64_t cursorId{ newRootId };
+            if (plan.m_squashed)
+            {
+                if (plan.m_snapshotDelta.has_value())
+                {
+                    cursorId = rebuilt.appendNodeWithEdge(newRootId, std::move(*plan.m_snapshotDelta), newRootId);
+                }
+            }
+            else
+            {
+                for (const uint64_t oldId : plan.m_spineIds)
+                {
+                    cursorId = rebuilt.appendNodeWithEdge(cursorId, m_nodes[oldId], cursorId);
+                }
+            }
+
+            FileSubtreeState newSub{};
+            newSub.m_rootNodeId = newRootId;
+            newSub.m_currentNodeId = cursorId;
+            newSub.m_baseHash = plan.m_baseHash;
+            if (plan.m_hasCurrentText)
+            {
+                newSub.m_cachedNodeId = cursorId;
+                newSub.m_cachedText = std::move(plan.m_currentText);
+            }
+            rebuilt.m_files[plan.m_fileKey] = std::move(newSub);
+        }
+
+        *this = std::move(rebuilt);
+        m_commitsSincePrune = 0ULL;
+    }
+
     std::optional<uint64_t> HistoryGraph::recordChange(
         const std::string& fileKey,
         const std::string_view currentBufferText,
@@ -622,7 +824,20 @@ namespace rogue
 
         sub->m_redoStack.clear();
         const uint64_t prevId{ sub->m_currentNodeId };
-        return (sub->m_currentNodeId = appendNodeWithEdge(prevId, std::move(candidate), prevId));
+        const uint64_t newId{ appendNodeWithEdge(prevId, std::move(candidate), prevId) };
+        sub->m_currentNodeId = newId;
+        sub->m_cachedNodeId = newId;
+        sub->m_cachedText = std::move(checkText);
+        if (++m_commitsSincePrune >= 32ULL)
+        {
+            m_commitsSincePrune = 0ULL;
+            pruneHistory();
+            if (const auto* updatedSub{ subtreeFor(fileKey) })
+            {
+                return updatedSub->m_currentNodeId;
+            }
+        }
+        return newId;
     }
 
     std::optional<uint64_t> HistoryGraph::recordChange(

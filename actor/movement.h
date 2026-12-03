@@ -49,16 +49,15 @@ namespace rogue
     void findCharBackward(Buffer& buffer, size_t& cursorByteOffset, char32_t target, uint32_t count = 1U) noexcept;
 
     // Pure Buffer mutations
-    void insertChar(Buffer& buffer, size_t& cursorByteOffset, char32_t codepoint);
-    void insertText(Buffer& buffer, size_t& cursorByteOffset, std::string_view utf8Text);
-    void deleteRange(Buffer& buffer, size_t& cursorByteOffset, size_t fromByte, size_t toByte);
-    void deleteAtCursor(Buffer& buffer, size_t& cursorByteOffset, Mode mode, uint32_t count = 1U);
-    void deleteBehindCursor(Buffer& buffer, size_t& cursorByteOffset, uint32_t count = 1U);
-
-    std::string deleteLines(Buffer& buffer, size_t& cursorByteOffset, uint32_t count = 1U);
-    void insertNewLineBelow(Buffer& buffer, size_t& cursorByteOffset);
-    void pasteAfter(Buffer& buffer, size_t& cursorByteOffset, std::string_view yankText, bool linewise, uint32_t count = 1U);
-    void pasteBefore(Buffer& buffer, size_t& cursorByteOffset, std::string_view yankText, bool linewise, uint32_t count = 1U);
+    void insertChar(Buffer& buffer, size_t& cursorByteOffset, char32_t codepoint, bool syncTags = true);
+    void insertText(Buffer& buffer, size_t& cursorByteOffset, std::string_view utf8Text, bool syncTags = true);
+    void deleteRange(Buffer& buffer, size_t& cursorByteOffset, size_t fromByte, size_t toByte, bool syncTags = true);
+    void deleteAtCursor(Buffer& buffer, size_t& cursorByteOffset, Mode mode, uint32_t count = 1U, bool syncTags = true);
+    void deleteBehindCursor(Buffer& buffer, size_t& cursorByteOffset, uint32_t count = 1U, bool syncTags = true);
+    std::string deleteLines(Buffer& buffer, size_t& cursorByteOffset, uint32_t count = 1U, bool syncTags = true);
+    void insertNewLineBelow(Buffer& buffer, size_t& cursorByteOffset, bool syncTags = true);
+    void pasteAfter(Buffer& buffer, size_t& cursorByteOffset, std::string_view yankText, bool linewise, uint32_t count = 1U, bool syncTags = true);
+    void pasteBefore(Buffer& buffer, size_t& cursorByteOffset, std::string_view yankText, bool linewise, uint32_t count = 1U, bool syncTags = true);
 }
 
 #endif // MOVEMENT_H

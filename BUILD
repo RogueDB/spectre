@@ -7,5 +7,6 @@ cc_binary(
         "//actor",
         "//commands",
         "//compositor",
+        "//platform",
     ],
 )

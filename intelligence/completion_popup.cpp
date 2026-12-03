@@ -396,7 +396,7 @@ namespace rogue
 
         const size_t rowCap{ (maxVisibleRows == 0ULL) ? 1ULL : maxVisibleRows };
         const uint32_t desiredHeight{ static_cast<uint32_t>(std::min(itemCount, rowCap)) };
-        const uint32_t clampedWidth{
+        const uint32_t finalWidth{
             std::min<uint32_t>(
                 layoutWidth,
                 static_cast<uint32_t>(std::clamp<size_t>(contentWidth, 24ULL, 64ULL))
@@ -411,55 +411,52 @@ namespace rogue
         const uint32_t rowsBelow{ (clampedAnchorY + 1U < layoutBottom) ? (layoutBottom - (clampedAnchorY + 1U)) : 0U };
         const uint32_t rowsAbove{ (clampedAnchorY > layoutY) ? (clampedAnchorY - layoutY) : 0U };
 
-        // Include the cursor's own row (+1U) so suggestion #0 always sits directly on clampedAnchorY
-        const uint32_t capacityDown{ 1U + rowsBelow };
-        const uint32_t capacityUp{ 1U + rowsAbove };
-
+        uint32_t x{ std::max(anchorX, layoutX) };
         uint32_t y{ clampedAnchorY };
         uint32_t height{ 1U };
         bool growUpward{ false };
 
-        if (rowsBelow >= rowsAbove)
+        if (x + finalWidth <= layoutRight)
         {
-            // Tie or more space below: anchor top row on cursor row, list remaining matches downward
-            height = std::min(desiredHeight, capacityDown);
-            y = clampedAnchorY;
-            growUpward = false;
-        }
-        else
-        {
-            // Strictly more space above: anchor bottom row on cursor row, list remaining matches upward
-            height = std::min(desiredHeight, capacityUp);
-            y = clampedAnchorY - (height - 1U);
-            growUpward = (height > 1U);
-        }
+            // Fits strictly to the right of cursor: share cursor's row so suggestion #0 aligns with it
+            const uint32_t capacityDown{ 1U + rowsBelow };
+            const uint32_t capacityUp{ 1U + rowsAbove };
 
-        // Place popup strictly to the right of cursor (`anchorX`), or strictly to the left (`<= anchorX - 1 - finalWidth`)
-        uint32_t x{ std::max(anchorX, layoutX) };
-        uint32_t finalWidth{ clampedWidth };
-
-        if (x + finalWidth > layoutRight)
-        {
-            const uint32_t rightSpace{ (layoutRight > x) ? (layoutRight - x) : 0U };
-            // Cursor itself sits at (anchorX - 1); space strictly left of cursor is [layoutX, anchorX - 1)
-            const uint32_t leftSpace{ (anchorX > layoutX + 1U) ? ((anchorX - 1U) - layoutX) : 0U };
-
-            if (leftSpace >= finalWidth)
+            if (rowsBelow >= rowsAbove)
             {
-                x = (anchorX - 1U) - finalWidth;
-            }
-            else if (rightSpace >= leftSpace && rightSpace > 0U)
-            {
-                finalWidth = rightSpace;
-            }
-            else if (leftSpace > 0U)
-            {
-                finalWidth = leftSpace;
-                x = (anchorX - 1U) - finalWidth;
+                height = std::min(desiredHeight, capacityDown);
+                y = clampedAnchorY;
+                growUpward = false;
             }
             else
             {
-                x = (layoutRight > finalWidth) ? (layoutRight - finalWidth) : layoutX;
+                height = std::min(desiredHeight, capacityUp);
+                y = clampedAnchorY - (height - 1U);
+                growUpward = (height > 1U);
+            }
+        }
+        else
+        {
+            // No room to the right: flush against right border and place strictly below (or above) cursor row
+            x = (layoutRight > finalWidth) ? (layoutRight - finalWidth) : layoutX;
+
+            if (rowsBelow >= desiredHeight || (rowsBelow > 0U && rowsBelow >= rowsAbove))
+            {
+                height = std::min(desiredHeight, rowsBelow);
+                y = clampedAnchorY + 1U;
+                growUpward = false;
+            }
+            else if (rowsAbove > 0U)
+            {
+                height = std::min(desiredHeight, rowsAbove);
+                y = clampedAnchorY - height;
+                growUpward = (height > 1U);
+            }
+            else
+            {
+                height = 1U;
+                y = clampedAnchorY;
+                growUpward = false;
             }
         }
 

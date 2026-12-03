@@ -1,6 +1,8 @@
 common --enable_bzlmod
 common --enable_platform_specific_config
 
+test --test_output=errors
+
 # --- Shared Build Settings (All Platforms) ---
 build --symlink_prefix=./distribution/bazel-
 build --incompatible_disallow_empty_glob=False

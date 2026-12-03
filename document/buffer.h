@@ -26,6 +26,13 @@ namespace rogue
         TypeScript,
         Markdown
     };
+    
+    struct BufferEditDelta
+    {
+        size_t m_begin{ 0ULL };
+        size_t m_oldLen{ 0ULL };
+        size_t m_newLen{ 0ULL };
+    };
 
     class Buffer
     {
@@ -56,7 +63,10 @@ namespace rogue
         std::string m_snapshotText{};
 
         std::string m_filePath{};
+        std::vector<BufferEditDelta> m_pendingSiblingDeltas{};
 
+        void recordEditDelta(const size_t begin, const size_t oldLen, const size_t newLen);
+ 
         void clear() noexcept;
         void clearStyles() noexcept;
         void markModified() noexcept;

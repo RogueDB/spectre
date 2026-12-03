@@ -727,62 +727,9 @@ namespace rogue
         PendingEditCapture captured{ std::move(m_pendingEdit) };
         m_pendingEdit = PendingEditCapture{};
 
-        auto fallbackCommit = [&]() -> uint32_t {
-            const auto nodeId{ commitBufferChange(buffer, captured.m_beforeText, std::move(captured.m_commands)) };
-            if (outLastNodeId) *outLastNodeId = nodeId;
-            return nodeId.has_value() ? 1U : 0U;
-        };
-
-        if (captured.m_spans.size() <= 1ULL) return fallbackCommit();
-
-        coalesceCursorEditSpans(captured.m_spans);
-        const std::string finalText{ buffer.m_data.toString() };
-        if (captured.m_beforeText == finalText) return 0U;
-
-        const bool spansValid{ std::all_of(captured.m_spans.begin(), captured.m_spans.end(), [&](const CursorEditSpan& sp) noexcept {
-            return sp.m_origBegin <= sp.m_origEnd && sp.m_origEnd <= captured.m_beforeText.size() &&
-                   sp.m_curBegin <= sp.m_curEnd && sp.m_curEnd <= finalText.size();
-        }) };
-        if (!spansValid) return fallbackCommit();
-
-        const std::string fileKey{ historyKeyFor(buffer) };
-        if (!m_history.subtreeFor(fileKey)) m_history.registerFile(fileKey, captured.m_beforeText);
-
-        std::string stepText{ captured.m_beforeText };
-        uint32_t committedCount{ 0U };
-        std::optional<uint64_t> lastId{ std::nullopt };
-
-        for (size_t i{ captured.m_spans.size() }; i > 0ULL; --i)
-        {
-            const CursorEditSpan& sp{ captured.m_spans[i - 1ULL] };
-            const std::string_view origSlice{ std::string_view{ stepText }.substr(sp.m_origBegin, sp.m_origEnd - sp.m_origBegin) };
-            const std::string_view curSlice{ std::string_view{ finalText }.substr(sp.m_curBegin, sp.m_curEnd - sp.m_curBegin) };
-            if (origSlice == curSlice) continue;
-
-            const TextDiff diff{ computeTextDiff(origSlice, curSlice) };
-            const auto recordedId{ m_history.recordChange(
-                fileKey, stepText, static_cast<uint32_t>(sp.m_origBegin + diff.m_prefix),
-                static_cast<uint32_t>(diff.m_erasedCount), std::string{ diff.m_replacement }, captured.m_commands) };
-
-            stepText.replace(sp.m_origBegin, sp.m_origEnd - sp.m_origBegin, curSlice);
-            if (recordedId.has_value()) { lastId = recordedId; ++committedCount; }
-        }
-
-        if (stepText != finalText)
-        {
-            if (const auto residualId{ commitBufferChange(buffer, stepText, captured.m_commands) })
-            {
-                lastId = residualId;
-                ++committedCount;
-            }
-        }
-        else if (committedCount > 0U)
-        {
-            autoSaveIfOpen(buffer);
-        }
-
-        if (outLastNodeId) *outLastNodeId = lastId;
-        return committedCount;
+        const auto nodeId{ commitBufferChange(buffer, captured.m_beforeText, std::move(captured.m_commands)) };
+        if (outLastNodeId) *outLastNodeId = nodeId;
+        return nodeId.has_value() ? 1U : 0U;
     }
 
     std::optional<uint64_t> Workspace::commitEditCapture(const Buffer& buffer)
@@ -807,12 +754,9 @@ namespace rogue
         if (!m_history.subtreeFor(fileKey)) m_history.registerFile(fileKey, beforeText);
 
         const TextDiff diff{ computeTextDiff(beforeText, afterText) };
-        const auto recordedId{ m_history.recordChange(
+        return m_history.recordChange(
             fileKey, beforeText, static_cast<uint32_t>(diff.m_prefix),
-            static_cast<uint32_t>(diff.m_erasedCount), std::string{ diff.m_replacement }, commands) };
-
-        if (recordedId.has_value()) autoSaveIfOpen(buffer);
-        return recordedId;
+            static_cast<uint32_t>(diff.m_erasedCount), std::string{ diff.m_replacement }, commands);
     }
 
     bool Workspace::applyHistoryStep(const bool isRedo, const std::optional<size_t> childBranchIdx)
@@ -943,6 +887,32 @@ namespace rogue
 
     void Workspace::reconcileCursors()
     {
+    	for (Buffer* buf : m_openBuffers)
+        {
+            if (!buf || buf->m_pendingSiblingDeltas.empty()) continue;
+
+            const size_t maxBytes{ buf->m_data.logicalSize() };
+            for (Window* window : *this)
+            {
+                if (!window || window == m_activeWindow || window->m_depth != 0U || &window->getDocument() != buf)
+                {
+                    continue;
+                }
+
+                for (const BufferEditDelta& d : buf->m_pendingSiblingDeltas)
+                {
+                    window->m_cursorIndex = shiftOffsetForDelta(window->m_cursorIndex, d.m_begin, d.m_oldLen, d.m_newLen, maxBytes);
+                    window->m_visualAnchor = shiftOffsetForDelta(window->m_visualAnchor, d.m_begin, d.m_oldLen, d.m_newLen, maxBytes);
+                    for (SecondaryCursor& sc : window->m_secondaryCursors)
+                    {
+                        sc.m_offset = shiftOffsetForDelta(sc.m_offset, d.m_begin, d.m_oldLen, d.m_newLen, maxBytes);
+                        sc.m_visualAnchor = shiftOffsetForDelta(sc.m_visualAnchor, d.m_begin, d.m_oldLen, d.m_newLen, maxBytes);
+                    }
+                }
+            }
+            buf->m_pendingSiblingDeltas.clear();
+        }
+        
         const bool userInMcMode{ m_user && m_user->m_mode == Mode::MultiCursor };
         const bool userInVisualMode{ m_user && m_user->m_mode == Mode::Visual };
         for (Window* window : *this)

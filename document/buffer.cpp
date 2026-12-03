@@ -39,6 +39,12 @@ namespace rogue
             return lineStarts.back();
         }
     }
+    
+    void Buffer::recordEditDelta(const size_t begin, const size_t oldLen, const size_t newLen)
+    {
+        if (oldLen == 0ULL && newLen == 0ULL) return;
+        m_pendingSiblingDeltas.push_back(BufferEditDelta{ begin, oldLen, newLen });
+    }
 
     void Buffer::clear() noexcept
     {

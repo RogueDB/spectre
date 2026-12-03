@@ -492,38 +492,43 @@ namespace rogue
         }
     }
 
-    void insertChar(Buffer& buffer, size_t& cursorByteOffset, const char32_t codepoint)
+    void insertChar(Buffer& buffer, size_t& cursorByteOffset, const char32_t codepoint, const bool syncTags)
     {
         if (codepoint == 0) return;
 
         auto& data = buffer.m_data;
         const size_t beforeSize{ data.logicalSize() };
         cursorByteOffset = std::min(cursorByteOffset, beforeSize);
+        const size_t insertPos{ cursorByteOffset };
 
-        data.moveCursor(cursorByteOffset);
+        data.moveCursor(insertPos);
         data.insertCodepoint(codepoint);
 
-        cursorByteOffset += (data.logicalSize() - beforeSize);
-        buffer.syncTaggedLinesWithText();
+        const size_t insertedBytes{ data.logicalSize() - beforeSize };
+        cursorByteOffset += insertedBytes;
+        buffer.recordEditDelta(insertPos, 0ULL, insertedBytes);
+        if (syncTags) buffer.syncTaggedLinesWithText();
         buffer.markModified();
     }
 
-    void insertText(Buffer& buffer, size_t& cursorByteOffset, const std::string_view utf8Text)
+    void insertText(Buffer& buffer, size_t& cursorByteOffset, const std::string_view utf8Text, const bool syncTags)
     {
         if (utf8Text.empty()) return;
 
         auto& data = buffer.m_data;
         cursorByteOffset = std::min(cursorByteOffset, data.logicalSize());
+        const size_t insertPos{ cursorByteOffset };
 
-        data.moveCursor(cursorByteOffset);
+        data.moveCursor(insertPos);
         data.insert(utf8Text);
 
         cursorByteOffset += utf8Text.size();
-        buffer.syncTaggedLinesWithText();
+        buffer.recordEditDelta(insertPos, 0ULL, utf8Text.size());
+        if (syncTags) buffer.syncTaggedLinesWithText();
         buffer.markModified();
     }
 
-    void deleteRange(Buffer& buffer, size_t& cursorByteOffset, const size_t fromByte, size_t toByte)
+    void deleteRange(Buffer& buffer, size_t& cursorByteOffset, const size_t fromByte, size_t toByte, const bool syncTags)
     {
         if (fromByte >= toByte) return;
 
@@ -536,11 +541,12 @@ namespace rogue
         cursorByteOffset = fromByte;
         data.moveCursor(cursorByteOffset);
 
-        buffer.syncTaggedLinesWithText();
+        buffer.recordEditDelta(fromByte, toByte - fromByte, 0ULL);
+        if (syncTags) buffer.syncTaggedLinesWithText();
         buffer.markModified();
     }
 
-    void deleteAtCursor(Buffer& buffer, size_t& cursorByteOffset, const Mode mode, const uint32_t count)
+    void deleteAtCursor(Buffer& buffer, size_t& cursorByteOffset, const Mode mode, const uint32_t count, const bool syncTags)
     {
         if (count == 0U) return;
 
@@ -553,7 +559,7 @@ namespace rogue
             endByte = nextByte;
         }
 
-        deleteRange(buffer, cursorByteOffset, cursorByteOffset, endByte);
+        deleteRange(buffer, cursorByteOffset, cursorByteOffset, endByte, syncTags);
 
         if (mode == Mode::Normal)
         {
@@ -566,7 +572,7 @@ namespace rogue
         }
     }
 
-    void deleteBehindCursor(Buffer& buffer, size_t& cursorByteOffset, const uint32_t count)
+    void deleteBehindCursor(Buffer& buffer, size_t& cursorByteOffset, const uint32_t count, const bool syncTags)
     {
         if (cursorByteOffset == 0ULL || count == 0U) return;
 
@@ -579,10 +585,10 @@ namespace rogue
             fromByte = prevByte;
         }
 
-        deleteRange(buffer, cursorByteOffset, fromByte, cursorByteOffset);
+        deleteRange(buffer, cursorByteOffset, fromByte, cursorByteOffset, syncTags);
     }
 
-    std::string deleteLines(Buffer& buffer, size_t& cursorByteOffset, const uint32_t count)
+    std::string deleteLines(Buffer& buffer, size_t& cursorByteOffset, const uint32_t count, const bool syncTags)
     {
         if (count == 0U) return {};
         auto& data = buffer.m_data;
@@ -631,12 +637,13 @@ namespace rogue
             cursorByteOffset = data.prevCodepointOffset(newTotal);
         }
         data.moveCursor(cursorByteOffset);
-        buffer.syncTaggedLinesWithText();
+        buffer.recordEditDelta(delStart, delEnd - delStart, 0ULL);
+        if (syncTags) buffer.syncTaggedLinesWithText();
         buffer.markModified();
         return removed;
     }
 
-    void insertNewLineBelow(Buffer& buffer, size_t& cursorByteOffset)
+    void insertNewLineBelow(Buffer& buffer, size_t& cursorByteOffset, const bool syncTags)
     {
         auto& data = buffer.m_data;
         const size_t totalBytes{ data.logicalSize() };
@@ -652,11 +659,12 @@ namespace rogue
         data.insertCodepoint(U'\n');
         cursorByteOffset = lineEnd + 1ULL;
         data.moveCursor(cursorByteOffset);
-        buffer.syncTaggedLinesWithText();
+        buffer.recordEditDelta(lineEnd, 0ULL, 1ULL);
+        if (syncTags) buffer.syncTaggedLinesWithText();
         buffer.markModified();
     }
 
-    void pasteAfter(Buffer& buffer, size_t& cursorByteOffset, const std::string_view yankText, const bool linewise, const uint32_t count)
+    void pasteAfter(Buffer& buffer, size_t& cursorByteOffset, const std::string_view yankText, const bool linewise, const uint32_t count, const bool syncTags)
     {
         if (yankText.empty() || count == 0U) return;
         auto& data = buffer.m_data;
@@ -682,6 +690,7 @@ namespace rogue
                 if (!block.empty() && block.back() == '\n') block.pop_back();
                 data.moveCursor(lineEnd);
                 data.insert(block);
+                buffer.recordEditDelta(lineEnd, 0ULL, block.size());
                 cursorByteOffset = lineEnd + 1ULL;
             }
             else
@@ -693,12 +702,13 @@ namespace rogue
                 }
                 data.moveCursor(insertPos);
                 data.insert(block);
+                buffer.recordEditDelta(insertPos, 0ULL, block.size());
                 cursorByteOffset = insertPos;
             }
         }
         else
         {
-            size_t insertPos{ totalBytes };
+            size_t insertPos{ cursorByteOffset };
             if (cursorByteOffset < totalBytes && data[cursorByteOffset] != '\n')
             {
                 insertPos = data.nextCodepointOffset(cursorByteOffset);
@@ -711,15 +721,16 @@ namespace rogue
             }
             data.moveCursor(insertPos);
             data.insert(payload);
+            buffer.recordEditDelta(insertPos, 0ULL, payload.size());
             cursorByteOffset = insertPos + (payload.empty() ? 0ULL : (payload.size() - 1ULL));
         }
 
         data.moveCursor(cursorByteOffset);
-        buffer.syncTaggedLinesWithText();
+        if (syncTags) buffer.syncTaggedLinesWithText();
         buffer.markModified();
     }
 
-    void pasteBefore(Buffer& buffer, size_t& cursorByteOffset, const std::string_view yankText, const bool linewise, const uint32_t count)
+    void pasteBefore(Buffer& buffer, size_t& cursorByteOffset, const std::string_view yankText, const bool linewise, const uint32_t count, const bool syncTags)
     {
         if (yankText.empty() || count == 0U) return;
         auto& data = buffer.m_data;
@@ -743,23 +754,26 @@ namespace rogue
 
             data.moveCursor(lineStart);
             data.insert(block);
+            buffer.recordEditDelta(lineStart, 0ULL, block.size());
             cursorByteOffset = lineStart;
         }
         else
         {
+            const size_t insertPos{ cursorByteOffset };
             std::string payload;
             payload.reserve(yankText.size() * count);
             for (uint32_t i{ 0U }; i < count; ++i)
             {
                 payload.append(yankText.data(), yankText.size());
             }
-            data.moveCursor(cursorByteOffset);
+            data.moveCursor(insertPos);
             data.insert(payload);
+            buffer.recordEditDelta(insertPos, 0ULL, payload.size());
             cursorByteOffset += (payload.empty() ? 0ULL : (payload.size() - 1ULL));
         }
 
         data.moveCursor(cursorByteOffset);
-        buffer.syncTaggedLinesWithText();
+        if (syncTags) buffer.syncTaggedLinesWithText();
         buffer.markModified();
     }
 }

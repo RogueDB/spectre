@@ -147,13 +147,20 @@ namespace rogue
         const std::string_view key,
         const std::string_view val,
         size_t& requestedActiveWorkspace,
+        bool& swapCapsEsc,
         std::vector<std::string>& warnings)
     {
-        if (key != "active_workspace") return;
-        if (!parseSizeT(val, requestedActiveWorkspace))
+        if (key == "active_workspace")
         {
-            warnings.push_back("Invalid active_workspace value; defaulting to 0.");
-            requestedActiveWorkspace = 0ULL;
+            if (!parseSizeT(val, requestedActiveWorkspace))
+            {
+                warnings.push_back("Invalid active_workspace value; defaulting to 0.");
+                requestedActiveWorkspace = 0ULL;
+            }
+        }
+        else if (key == "swap_caps_esc")
+        {
+            swapCapsEsc = (val == "1" || val == "true");
         }
     }
 
@@ -509,6 +516,7 @@ namespace rogue
         out << "# Spectre Session Configuration\n";
         out << "version=1\n";
         out << "active_workspace=" << compositor.m_activeWorkspaceIndex << "\n";
+        out << "swap_caps_esc=" << (m_swapCapsEsc ? "1" : "0") << "\n";
 
         for (size_t wsIdx{ 0ULL }; wsIdx < compositor.m_workspaces.size(); ++wsIdx)
         {
@@ -614,9 +622,9 @@ namespace rogue
             const std::string_view val{ std::string_view(line).substr(eq + 1ULL) };
 
             switch (section)
-            {
-                case SessionSection::Root:
-                    parseRootEntry(key, val, requestedActiveWorkspace, result.m_warnings);
+            { 
+            	case SessionSection::Root:
+                    parseRootEntry(key, val, requestedActiveWorkspace, m_swapCapsEsc, result.m_warnings);
                     break;
                 case SessionSection::Workspace:
                     if (currentWs)

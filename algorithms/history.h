@@ -49,6 +49,13 @@ namespace rogue
         uint64_t m_from{ 0ULL };
         uint64_t m_to{ 0ULL };
     };
+    
+    struct HistoryPruneLimits
+    {
+        size_t m_maxNodesPerFile{ 100ULL };
+        size_t m_maxBytesPerFile{ 25ULL * 1024ULL };
+        size_t m_maxRepoBytes{ 500ULL * 1024ULL };
+    };
 
     enum class DriftStatus : uint8_t
     {
@@ -90,6 +97,10 @@ namespace rogue
         uint64_t m_currentNodeId{ 0ULL };
         StateHash m_baseHash{};
         std::vector<uint64_t> m_redoStack{};
+        
+        uint64_t m_cachedNodeId{ 0ULL };
+	    std::string m_cachedText{};
+
     };
 
     [[nodiscard]] StateHash computeStateHash(std::string_view content) noexcept;
@@ -109,7 +120,7 @@ namespace rogue
         std::unordered_map<std::string, FileSubtreeState> m_files{};
         std::unordered_map<uint64_t, std::string> m_fileRootToKey{};
         std::string m_activeFile{};
-
+        
         // Lazy base content provider (typically bound to JjClient::showFileAtRevision)
         BaseContentResolver m_baseResolver{};
 
@@ -213,6 +224,8 @@ namespace rogue
         [[nodiscard]] bool deserializeHistoryLog(std::string_view payload);
 
     private:
+    	size_t m_commitsSincePrune{ 0ULL };
+    	void pruneHistory(const HistoryPruneLimits& limits = {});
         void ensureGlobalRoot();
         [[nodiscard]] bool nodeBelongsToFile(uint64_t nodeId, const std::string& fileKey) const noexcept;
         [[nodiscard]] std::optional<uint64_t> findExternalChildMatching(

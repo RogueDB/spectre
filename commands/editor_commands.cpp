@@ -156,21 +156,57 @@ namespace rogue
             if (cursors.size() != initialCount) win.invalidateCursorUndoBatches();
         }
 
-        void shiftLaterCursors(
+        void applyCursorDeltas(
             std::vector<ActiveCursorState>& cursors,
-            const size_t editedIdx,
-            const size_t sizeBefore,
-            const size_t sizeAfter,
-            const size_t minFloorOffset) noexcept
+            const std::vector<ptrdiff_t>& deltas,
+            const size_t finalSize,
+            const bool syncVisualAnchor = false) noexcept
         {
-            const ptrdiff_t delta{ static_cast<ptrdiff_t>(sizeAfter) - static_cast<ptrdiff_t>(sizeBefore) };
-            for (size_t j{ editedIdx + 1ULL }; j < cursors.size(); ++j)
+            ptrdiff_t cumulative{ 0 };
+            size_t prevOffset{ 0ULL };
+            for (size_t i{ 0ULL }; i < cursors.size(); ++i)
             {
-                const ptrdiff_t shifted{ static_cast<ptrdiff_t>(cursors[j].m_offset) + delta };
-                const size_t clamped{
-                    (shifted < static_cast<ptrdiff_t>(minFloorOffset)) ? minFloorOffset : static_cast<size_t>(shifted)
-                };
-                cursors[j].m_offset = std::min(clamped, sizeAfter);
+                const ptrdiff_t shifted{ static_cast<ptrdiff_t>(cursors[i].m_offset) + cumulative };
+                size_t clamped{ (shifted < 0) ? 0ULL : std::min(static_cast<size_t>(shifted), finalSize) };
+                if (i > 0ULL && clamped < prevOffset) clamped = prevOffset;
+                cursors[i].m_offset = clamped;
+                if (syncVisualAnchor) cursors[i].m_visualAnchor = clamped;
+                prevOffset = clamped;
+                cumulative += deltas[i];
+            }
+        }
+
+        void applyMultiCursorSpanDeltas(
+            Workspace* ws,
+            const std::vector<ptrdiff_t>& deltas,
+            const size_t finalSize) noexcept
+        {
+            if (!ws || ws->m_pendingEdit.m_spans.size() != deltas.size()) return;
+            auto& spans = ws->m_pendingEdit.m_spans;
+            const size_t beforeSize{ ws->m_pendingEdit.m_beforeText.size() };
+
+            ptrdiff_t cumulative{ 0 };
+            for (size_t i{ 0ULL }; i < spans.size(); ++i)
+            {
+                CursorEditSpan& sp{ spans[i] };
+                const ptrdiff_t newBegin{ static_cast<ptrdiff_t>(sp.m_curBegin) + cumulative };
+                const ptrdiff_t newEnd{ static_cast<ptrdiff_t>(sp.m_curEnd) + cumulative + deltas[i] };
+
+                sp.m_curBegin = (newBegin < 0) ? 0ULL : std::min(static_cast<size_t>(newBegin), finalSize);
+                if (newEnd < static_cast<ptrdiff_t>(sp.m_curBegin))
+                {
+                    const size_t underflow{ static_cast<size_t>(static_cast<ptrdiff_t>(sp.m_curBegin) - newEnd) };
+                    sp.m_origBegin = (sp.m_origBegin > underflow) ? (sp.m_origBegin - underflow) : 0ULL;
+                    sp.m_origEnd = std::min(sp.m_origEnd, beforeSize);
+                    sp.m_curBegin = (sp.m_curBegin > underflow) ? (sp.m_curBegin - underflow) : 0ULL;
+                    sp.m_curEnd = sp.m_curBegin;
+                }
+                else
+                {
+                    sp.m_curEnd = std::min(static_cast<size_t>(newEnd), finalSize);
+                }
+
+                cumulative += deltas[i];
             }
         }
 
@@ -219,21 +255,29 @@ namespace rogue
             std::vector<ActiveCursorState>& cursors,
             Fn&& mutateOne)
         {
-            uint32_t committedCount{ 0U };
+            const std::string beforeText{ ws ? buf.m_data.toString() : std::string{} };
+            std::vector<ptrdiff_t> deltas(cursors.size(), 0);
+            bool anyMutated{ false };
+
             for (size_t idx{ cursors.size() }; idx > 0ULL; --idx)
             {
                 const size_t i{ idx - 1ULL };
-                const std::string stepBefore{ ws ? buf.m_data.toString() : std::string{} };
                 const size_t sizeBefore{ buf.m_data.logicalSize() };
                 size_t floorOffset{ cursors[i].m_offset };
                 if (!mutateOne(i, floorOffset)) continue;
 
+                anyMutated = true;
                 const size_t sizeAfter{ buf.m_data.logicalSize() };
-                shiftLaterCursors(cursors, i, sizeBefore, sizeAfter, floorOffset);
-                if (ws && ws->commitBufferChange(buf, stepBefore, mnemonic).has_value())
-                {
-                    ++committedCount;
-                }
+                deltas[i] = static_cast<ptrdiff_t>(sizeAfter) - static_cast<ptrdiff_t>(sizeBefore);
+            }
+
+            applyCursorDeltas(cursors, deltas, buf.m_data.logicalSize());
+            if (anyMutated) buf.syncTaggedLinesWithText();
+
+            uint32_t committedCount{ 0U };
+            if (anyMutated && ws && ws->commitBufferChange(buf, beforeText, mnemonic).has_value())
+            {
+                committedCount = 1U;
             }
             finalizeMultiCursorCommit(buf, win, cursors, committedCount);
         }
@@ -509,6 +553,7 @@ namespace rogue
             if (isChange)
             {
                 std::string beforeText{ ws ? buf.m_data.toString() : std::string{} };
+                std::vector<ptrdiff_t> deltas(cursors.size(), 0);
                 size_t minEditedStart{ totalBytes };
 
                 for (size_t idx{ cursors.size() }; idx > 0ULL; --idx)
@@ -522,17 +567,18 @@ namespace rogue
                     if (from < cursors[i].m_origEnd)
                     {
                         const size_t sizeBefore{ buf.m_data.logicalSize() };
-                        deleteRange(buf, cursors[i].m_offset, from, cursors[i].m_origEnd);
-                        shiftLaterCursors(cursors, i, sizeBefore, buf.m_data.logicalSize(), cursors[i].m_offset);
+                        deleteRange(buf, cursors[i].m_offset, from, cursors[i].m_origEnd, false);
+                        deltas[i] = static_cast<ptrdiff_t>(buf.m_data.logicalSize()) - static_cast<ptrdiff_t>(sizeBefore);
                         minEditedStart = from;
                     }
                     else
                     {
                         cursors[i].m_offset = std::min(from, buf.m_data.logicalSize());
                     }
-                    cursors[i].m_visualAnchor = cursors[i].m_offset;
                 }
 
+                applyCursorDeltas(cursors, deltas, buf.m_data.logicalSize(), true);
+                buf.syncTaggedLinesWithText();
                 win.exitVisualMode();
                 deduplicateActiveCursors(win, cursors);
 
@@ -561,7 +607,9 @@ namespace rogue
                 return true;
             }
 
-            uint32_t committedCount{ 0U };
+            const std::string beforeText{ ws ? buf.m_data.toString() : std::string{} };
+            std::vector<ptrdiff_t> deltas(cursors.size(), 0);
+            bool anyMutated{ false };
             size_t minEditedStart{ totalBytes };
 
             for (size_t idx{ cursors.size() }; idx > 0ULL; --idx)
@@ -573,16 +621,14 @@ namespace rogue
                 if (isPaste && pastePayloads[i].first.empty())
                 {
                     cursors[i].m_offset = std::min(from, buf.m_data.logicalSize());
-                    cursors[i].m_visualAnchor = cursors[i].m_offset;
                     continue;
                 }
 
                 if (from < to || (isPaste && !pastePayloads[i].first.empty()))
                 {
-                    const std::string stepBefore{ ws ? buf.m_data.toString() : std::string{} };
                     const size_t sizeBefore{ buf.m_data.logicalSize() };
 
-                    if (from < to) deleteRange(buf, cursors[i].m_offset, from, to);
+                    if (from < to) deleteRange(buf, cursors[i].m_offset, from, to, false);
                     else cursors[i].m_offset = std::min(from, buf.m_data.logicalSize());
 
                     if (isPaste)
@@ -593,21 +639,31 @@ namespace rogue
                             toInsert.push_back('\n');
                         }
                         const uint32_t reps{ (cmd.m_count == 0U) ? 1U : cmd.m_count };
-                        buf.m_data.moveCursor(cursors[i].m_offset);
+                        const size_t insertPos{ cursors[i].m_offset };
+                        buf.m_data.moveCursor(insertPos);
                         for (uint32_t r{ 0U }; r < reps; ++r) buf.m_data.insert(toInsert);
+                        buf.recordEditDelta(insertPos, 0ULL, toInsert.size() * reps);
                         buf.markModified();
-                        buf.m_data.moveCursor(cursors[i].m_offset);
+                        buf.m_data.moveCursor(insertPos);
                     }
 
-                    shiftLaterCursors(cursors, i, sizeBefore, buf.m_data.logicalSize(), cursors[i].m_offset);
+                    deltas[i] = static_cast<ptrdiff_t>(buf.m_data.logicalSize()) - static_cast<ptrdiff_t>(sizeBefore);
+                    anyMutated = true;
                     minEditedStart = from;
-                    if (ws && ws->commitBufferChange(buf, stepBefore, mnemonic).has_value()) ++committedCount;
                 }
                 else
                 {
                     cursors[i].m_offset = std::min(from, buf.m_data.logicalSize());
                 }
-                cursors[i].m_visualAnchor = cursors[i].m_offset;
+            }
+
+            applyCursorDeltas(cursors, deltas, buf.m_data.logicalSize(), true);
+            if (anyMutated) buf.syncTaggedLinesWithText();
+
+            uint32_t committedCount{ 0U };
+            if (anyMutated && ws && ws->commitBufferChange(buf, beforeText, mnemonic).has_value())
+            {
+                committedCount = 1U;
             }
 
             win.exitVisualMode();
@@ -638,6 +694,26 @@ namespace rogue
             }
             return extractByteRange(buf, lineStart, indentEnd);
         }
+        
+        [[nodiscard]] size_t advanceOneUtf8Char(const Buffer& buf, size_t offset) noexcept
+        {
+            const size_t totalBytes{ buf.m_data.logicalSize() };
+            if (offset >= totalBytes) return totalBytes;
+            ++offset;
+            while (offset < totalBytes && (static_cast<unsigned char>(buf.m_data[offset]) & 0xC0U) == 0x80U)
+            {
+                ++offset;
+            }
+            return offset;
+        }
+
+        [[nodiscard]] constexpr bool isInclusiveChangeMotion(const Action action) noexcept
+        {
+            return action == Action::FindCharForward ||
+                   action == Action::FindCharBackward ||
+                   action == Action::WordEndNext ||
+                   action == Action::WordStartPrevious; // 'W'
+        }
     } // namespace
 
     void executeOperatorSpanCommand(User& user, Buffer& buf, Window& win, const MultiCommand& cmd, Workspace* ws)
@@ -656,7 +732,11 @@ namespace rogue
             if (startPos != endPos)
             {
                 const size_t from{ std::min(startPos, endPos) };
-                const size_t to{ std::max(startPos, endPos) };
+                size_t to{ std::max(startPos, endPos) };
+                if (entersInsert && isInclusiveChangeMotion(cmd.m_action))
+                {
+                    to = advanceOneUtf8Char(buf, to);
+                }
                 win.clearPerCursorYanks();
                 user.yankSpan(extractByteRange(buf, from, to), false);
 
@@ -699,6 +779,10 @@ namespace rogue
 
             c.m_origBegin = std::min(c.m_offset, probeOffset);
             c.m_origEnd = std::min(std::max(c.m_offset, probeOffset), totalBytes);
+            if (entersInsert && probeOffset != c.m_offset && isInclusiveChangeMotion(cmd.m_action))
+            {
+                c.m_origEnd = advanceOneUtf8Char(buf, c.m_origEnd);
+            }
             c.m_hasYank = true;
             c.m_yankText = extractByteRange(buf, c.m_origBegin, c.m_origEnd);
             c.m_yankLinewise = false;
@@ -719,6 +803,8 @@ namespace rogue
         if (entersInsert)
         {
             std::string beforeText{ ws ? buf.m_data.toString() : std::string{} };
+            std::vector<ptrdiff_t> deltas(cursors.size(), 0);
+
             for (size_t idx{ cursors.size() }; idx > 0ULL; --idx)
             {
                 const size_t i{ idx - 1ULL };
@@ -727,8 +813,8 @@ namespace rogue
                 if (from < cursors[i].m_origEnd)
                 {
                     const size_t sizeBefore{ buf.m_data.logicalSize() };
-                    deleteRange(buf, cursors[i].m_offset, from, cursors[i].m_origEnd);
-                    shiftLaterCursors(cursors, i, sizeBefore, buf.m_data.logicalSize(), cursors[i].m_offset);
+                    deleteRange(buf, cursors[i].m_offset, from, cursors[i].m_origEnd, false);
+                    deltas[i] = static_cast<ptrdiff_t>(buf.m_data.logicalSize()) - static_cast<ptrdiff_t>(sizeBefore);
                     minDeletedStart = from;
                 }
                 else
@@ -737,6 +823,8 @@ namespace rogue
                 }
             }
 
+            applyCursorDeltas(cursors, deltas, buf.m_data.logicalSize());
+            buf.syncTaggedLinesWithText();
             deduplicateActiveCursors(win, cursors);
             if (ws)
             {
@@ -762,7 +850,7 @@ namespace rogue
                     cursors[i].m_offset = std::min(from, buf.m_data.logicalSize());
                     return false;
                 }
-                deleteRange(buf, cursors[i].m_offset, from, to);
+                deleteRange(buf, cursors[i].m_offset, from, to, false);
                 floorOffset = cursors[i].m_offset;
                 minDeletedStart = from;
                 return true;
@@ -771,7 +859,7 @@ namespace rogue
 
         recordIfRepeatable(user, cmd);
     }
-
+    
     void replayMacroSteps(
         Compositor& compositor,
         const std::vector<MultiCommand>& steps,
@@ -1000,6 +1088,9 @@ namespace rogue
                 if (Window* next{ ws.findWindowInDirection(&win, win.m_x, win.m_y, entry.m_dir) })
                 {
                     ws.setActiveWindow(*next);
+                    Buffer& nextBuf{ next->getDocument() };
+                    next->m_cursorIndex = std::min(next->m_cursorIndex, nextBuf.m_data.logicalSize());
+                    nextBuf.m_data.moveCursor(next->m_cursorIndex);
                 }
                 recordIfRepeatable(user, cmd);
                 return true;
@@ -1298,6 +1389,7 @@ namespace rogue
 
                     const bool singleCursor{ !win.hasMultipleCursors() };
                     ws.commitEditCapture(buf);
+                    ws.autoSaveBuffer(buf);
                     if (singleCursor && (!win.m_undoBatchSizes.empty() || !win.m_redoBatchSizes.empty()))
                     {
                         win.recordUndoBatch(1U);
@@ -1356,7 +1448,7 @@ namespace rogue
         if (user.m_mode == Mode::MultiCursor) return;
         if (user.m_mode == Mode::Visual)
         {
-            executeVisualOperation(user, buf, win, cmd, ws);
+            static_cast<void>(executeVisualOperation(user, buf, win, cmd, ws));
             return;
         }
 
@@ -1430,10 +1522,12 @@ namespace rogue
                         for (const char ch : toInsert) ws->appendEditCommand(ch);
                     }
 
-                    buf.m_data.moveCursor(win.m_cursorIndex);
+                    const size_t insertPos{ win.m_cursorIndex };
+                    buf.m_data.moveCursor(insertPos);
                     buf.m_data.insert(toInsert);
                     win.m_cursorIndex += toInsert.size();
                     buf.m_data.moveCursor(win.m_cursorIndex);
+                    buf.recordEditDelta(insertPos, 0ULL, toInsert.size());
                     buf.markModified();
                     finalizeCursorAndScroll(buf, win);
                     break;
@@ -1549,17 +1643,20 @@ namespace rogue
                     ws->appendEditCommand(static_cast<char>(ch));
                 }
 
+                std::vector<ptrdiff_t> deltas(cursors.size(), 0);
                 for (size_t idx{ cursors.size() }; idx > 0ULL; --idx)
                 {
                     const size_t i{ idx - 1ULL };
                     syncInsertSpanToCursor(i, cursors[i].m_offset);
                     const size_t sizeBefore{ buf.m_data.logicalSize() };
-                    insertChar(buf, cursors[i].m_offset, ch);
-                    const size_t sizeAfter{ buf.m_data.logicalSize() };
-                    shiftLaterCursors(cursors, i, sizeBefore, sizeAfter, cursors[i].m_offset);
-                    if (ws) ws->notifyMultiCursorInsert(i, sizeAfter - sizeBefore);
+                    insertChar(buf, cursors[i].m_offset, ch, false);
+                    deltas[i] = static_cast<ptrdiff_t>(buf.m_data.logicalSize()) - static_cast<ptrdiff_t>(sizeBefore);
                 }
 
+                const size_t finalSize{ buf.m_data.logicalSize() };
+                applyCursorDeltas(cursors, deltas, finalSize);
+                applyMultiCursorSpanDeltas(ws, deltas, finalSize);
+                buf.syncTaggedLinesWithText();
                 storeActiveCursors(win, cursors);
                 finalizeCursorAndScroll(buf, win);
                 break;
@@ -1570,6 +1667,7 @@ namespace rogue
                 ensureMultiInsertCapture();
                 if (ws) ws->appendEditCommand('\n');
 
+                std::vector<ptrdiff_t> deltas(cursors.size(), 0);
                 for (size_t idx{ cursors.size() }; idx > 0ULL; --idx)
                 {
                     const size_t i{ idx - 1ULL };
@@ -1579,25 +1677,28 @@ namespace rogue
                         user.m_input.isInBracketedPaste()
                             ? std::string{}
                             : extractLineLeadingIndent(buf, cursors[i].m_offset, cursors[i].m_offset) };
-                    
+
                     std::string toInsert;
                     toInsert.reserve(1ULL + indent.size());
                     toInsert.push_back('\n');
                     toInsert.append(indent);
 
+                    const size_t insertPos{ cursors[i].m_offset };
                     const size_t sizeBefore{ buf.m_data.logicalSize() };
-                    buf.m_data.moveCursor(cursors[i].m_offset);
+                    buf.m_data.moveCursor(insertPos);
                     buf.m_data.insert(toInsert);
                     cursors[i].m_offset += toInsert.size();
+                    buf.recordEditDelta(insertPos, 0ULL, toInsert.size());
                     buf.markModified();
-                    const size_t sizeAfter{ buf.m_data.logicalSize() };
-
-                    shiftLaterCursors(cursors, i, sizeBefore, sizeAfter, cursors[i].m_offset);
-                    if (ws) ws->notifyMultiCursorInsert(i, sizeAfter - sizeBefore);
+                    deltas[i] = static_cast<ptrdiff_t>(buf.m_data.logicalSize()) - static_cast<ptrdiff_t>(sizeBefore);
                 }
 
-                buf.m_data.moveCursor(win.m_cursorIndex);
+                const size_t finalSize{ buf.m_data.logicalSize() };
+                applyCursorDeltas(cursors, deltas, finalSize);
+                applyMultiCursorSpanDeltas(ws, deltas, finalSize);
+                buf.syncTaggedLinesWithText();
                 storeActiveCursors(win, cursors);
+                buf.m_data.moveCursor(win.m_cursorIndex);
                 finalizeCursorAndScroll(buf, win);
                 break;
             }
@@ -1607,17 +1708,20 @@ namespace rogue
                 ensureMultiInsertCapture();
                 if (ws) ws->appendEditCommand('\b');
 
+                std::vector<ptrdiff_t> deltas(cursors.size(), 0);
                 for (size_t idx{ cursors.size() }; idx > 0ULL; --idx)
                 {
                     const size_t i{ idx - 1ULL };
                     syncInsertSpanToCursor(i, cursors[i].m_offset);
                     const size_t sizeBefore{ buf.m_data.logicalSize() };
-                    deleteBehindCursor(buf, cursors[i].m_offset, 1U);
-                    const size_t sizeAfter{ buf.m_data.logicalSize() };
-                    shiftLaterCursors(cursors, i, sizeBefore, sizeAfter, cursors[i].m_offset);
-                    if (ws && sizeBefore > sizeAfter) ws->notifyMultiCursorEraseBehind(i, cursors[i].m_offset, sizeBefore - sizeAfter);
+                    deleteBehindCursor(buf, cursors[i].m_offset, 1U, false);
+                    deltas[i] = static_cast<ptrdiff_t>(buf.m_data.logicalSize()) - static_cast<ptrdiff_t>(sizeBefore);
                 }
 
+                const size_t finalSize{ buf.m_data.logicalSize() };
+                applyCursorDeltas(cursors, deltas, finalSize);
+                applyMultiCursorSpanDeltas(ws, deltas, finalSize);
+                buf.syncTaggedLinesWithText();
                 deduplicateActiveCursors(win, cursors);
                 storeActiveCursors(win, cursors);
                 finalizeCursorAndScroll(buf, win);
@@ -1628,18 +1732,20 @@ namespace rogue
                 if (user.m_mode == Mode::Insert)
                 {
                     ensureMultiInsertCapture();
+                    std::vector<ptrdiff_t> deltas(cursors.size(), 0);
                     for (size_t idx{ cursors.size() }; idx > 0ULL; --idx)
                     {
                         const size_t i{ idx - 1ULL };
                         syncInsertSpanToCursor(i, cursors[i].m_offset);
-                        const size_t eraseBegin{ cursors[i].m_offset };
                         const size_t sizeBefore{ buf.m_data.logicalSize() };
-                        deleteAtCursor(buf, cursors[i].m_offset, user.m_mode, cmd.m_count);
-                        const size_t sizeAfter{ buf.m_data.logicalSize() };
-                        shiftLaterCursors(cursors, i, sizeBefore, sizeAfter, cursors[i].m_offset);
-                        if (ws && sizeBefore > sizeAfter) ws->notifyMultiCursorEraseAt(i, eraseBegin, sizeBefore - sizeAfter);
+                        deleteAtCursor(buf, cursors[i].m_offset, user.m_mode, cmd.m_count, false);
+                        deltas[i] = static_cast<ptrdiff_t>(buf.m_data.logicalSize()) - static_cast<ptrdiff_t>(sizeBefore);
                     }
 
+                    const size_t finalSize{ buf.m_data.logicalSize() };
+                    applyCursorDeltas(cursors, deltas, finalSize);
+                    applyMultiCursorSpanDeltas(ws, deltas, finalSize);
+                    buf.syncTaggedLinesWithText();
                     deduplicateActiveCursors(win, cursors);
                     storeActiveCursors(win, cursors);
                     finalizeCursorAndScroll(buf, win);
@@ -1649,7 +1755,7 @@ namespace rogue
 
             case Action::DeleteAtCursor:
                 runMultiCursorCommit(buf, win, ws, mnemonic, cursors, [&](const size_t i, size_t& floorOffset) {
-                    deleteAtCursor(buf, cursors[i].m_offset, user.m_mode, cmd.m_count);
+                    deleteAtCursor(buf, cursors[i].m_offset, user.m_mode, cmd.m_count, false);
                     floorOffset = cursors[i].m_offset;
                     return true;
                 });
@@ -1657,7 +1763,7 @@ namespace rogue
 
             case Action::DeleteBehindCursor:
                 runMultiCursorCommit(buf, win, ws, mnemonic, cursors, [&](const size_t i, size_t& floorOffset) {
-                    deleteBehindCursor(buf, cursors[i].m_offset, cmd.m_count);
+                    deleteBehindCursor(buf, cursors[i].m_offset, cmd.m_count, false);
                     floorOffset = cursors[i].m_offset;
                     return true;
                 });
@@ -1668,9 +1774,19 @@ namespace rogue
                 if (buf.m_data.logicalSize() == 0ULL) break;
 
                 std::vector<size_t> startLines(cursors.size());
+                size_t scanPos{ 0ULL };
+                size_t currentLine{ 0ULL };
+                const size_t totalBytes{ buf.m_data.logicalSize() };
                 for (size_t i{ 0ULL }; i < cursors.size(); ++i)
                 {
-                    startLines[i] = lineIndexAtOffset(buf, cursors[i].m_offset);
+                    const size_t target{ std::min(cursors[i].m_offset, totalBytes) };
+                    while (scanPos < target)
+                    {
+                        if (buf.m_data[scanPos] == '\n') ++currentLine;
+                        ++scanPos;
+                    }
+                    startLines[i] = currentLine;
+
                     const std::string yanked{ extractLineSpanAt(buf, cursors[i].m_offset, cmd.m_count) };
                     cursors[i].m_hasYank = true;
                     cursors[i].m_yankText = yanked;
@@ -1687,7 +1803,7 @@ namespace rogue
                         return false;
                     }
                     const uint32_t maxLines{ static_cast<uint32_t>(std::min<size_t>(cmd.m_count, lowestDeletedLine - startLines[i])) };
-                    deleteLines(buf, cursors[i].m_offset, maxLines);
+                    deleteLines(buf, cursors[i].m_offset, maxLines, false);
                     lowestDeletedLine = startLines[i];
                     lastLandingOffset = cursors[i].m_offset;
                     floorOffset = cursors[i].m_offset;
@@ -1717,8 +1833,8 @@ namespace rogue
                     const bool linewise{ cursors[i].m_hasYank ? cursors[i].m_yankLinewise : user.m_yankRegister.m_linewise };
                     if (text.empty()) return false;
                     floorOffset = cursors[i].m_offset;
-                    if (cmd.m_action == Action::PasteAfter) pasteAfter(buf, cursors[i].m_offset, text, linewise, cmd.m_count);
-                    else pasteBefore(buf, cursors[i].m_offset, text, linewise, cmd.m_count);
+                    if (cmd.m_action == Action::PasteAfter) pasteAfter(buf, cursors[i].m_offset, text, linewise, cmd.m_count, false);
+                    else pasteBefore(buf, cursors[i].m_offset, text, linewise, cmd.m_count, false);
                     return true;
                 });
                 break;
