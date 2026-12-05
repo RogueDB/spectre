@@ -114,19 +114,19 @@ TEST(GraphMenuTest, PopulateFromHistoryGraphCoversMultiFileFuzzyRankingSummaries
     EXPECT_EQ(model.m_rows[2].m_summary, "[docs/readme.md (jj base)]");
     EXPECT_EQ(model.m_rows[3].m_fileKey, "src/alpha.cpp");
 
-    // Verify diamond merge rails & connectors:
-    // [3] = merged ("@ " / "├─╮"), [4] = a1 ("○ │ " / "│ │"), [5] = a2 ("│ ○ " / "├─╯"), [6] = root ("○ " / "")
+    // Verify compressed diamond merge rails & connectors:
+    // [3] = merged ("@ " / "├─╮"), [4] = a1 ("│ │ " / ""), [5] = a2 ("│ │ " / "├─╯"), [6] = root ("│ " / "")
     EXPECT_NE(model.m_rows[3].m_summary.find("merge "), std::string::npos);
     EXPECT_EQ(model.m_rows[3].m_graphRail, "@ ");
     EXPECT_EQ(model.m_rows[3].m_connectorRail, "├─╮");
     EXPECT_NE(model.m_rows[4].m_summary.find("c @0"), std::string::npos);
-    EXPECT_EQ(model.m_rows[4].m_graphRail, "○ │ ");
-    EXPECT_EQ(model.m_rows[4].m_connectorRail, "│ │");
+    EXPECT_EQ(model.m_rows[4].m_graphRail, "│ │ ");
+    EXPECT_EQ(model.m_rows[4].m_connectorRail, "");
     EXPECT_NE(model.m_rows[5].m_summary.find("edit "), std::string::npos);
-    EXPECT_EQ(model.m_rows[5].m_graphRail, "│ ○ ");
+    EXPECT_EQ(model.m_rows[5].m_graphRail, "│ │ ");
     EXPECT_EQ(model.m_rows[5].m_connectorRail, "├─╯");
     EXPECT_TRUE(model.m_rows[6].m_isRoot);
-    EXPECT_EQ(model.m_rows[6].m_graphRail, "○ ");
+    EXPECT_EQ(model.m_rows[6].m_graphRail, "│ ");
     EXPECT_EQ(model.m_rows[6].m_connectorRail, "");
 
     // 2. Preserves cursor & selection across repopulate

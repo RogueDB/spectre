@@ -32,6 +32,7 @@ namespace rogue
         // Global (Space + ; + ...)
         Quit,          // Space + ; + q
         NewFile,       // Space + ; + n
+        CodeAnalysis,       // Space + ; + n
         RequestLease,  // Space + ; + r
         ReleaseLease,  // Space + ; + R
 
@@ -103,6 +104,7 @@ namespace rogue
         TopFile,    // Space + g
         BottomFile, // Space + G
         BlockEnd,   // '%'
+        SelectInnerContext, // 'i' after d/c/y or in Visual mode (di, ci, yi, vi)
 
         // Character Search Nav
         FindCharForward,  // f + [char]

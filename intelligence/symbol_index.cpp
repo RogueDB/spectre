@@ -9,6 +9,8 @@
 #include <unordered_set>
 #include <utility>
 
+#include "algorithms/metrics.h"
+
 namespace rogue
 {
     namespace
@@ -158,38 +160,6 @@ namespace rogue
         {
             return raw <= static_cast<uint8_t>(SymbolKind::EnumConstant);
         }
-    }
-
-    std::string normalizeRelativePath(const std::string_view path)
-    {
-        std::string out;
-        out.reserve(path.size());
-
-        bool prevSlash{ false };
-        for (const char ch : path)
-        {
-            const char norm{ (ch == '\\') ? '/' : ch };
-            if (norm == '/')
-            {
-                if (!prevSlash)
-                {
-                    out.push_back('/');
-                    prevSlash = true;
-                }
-            }
-            else
-            {
-                out.push_back(norm);
-                prevSlash = false;
-            }
-        }
-
-        while (out.size() >= 2ULL && out[0] == '.' && out[1] == '/')
-        {
-            out.erase(0ULL, 2ULL);
-        }
-
-        return out;
     }
 
     // -------------------------------------------------------------------------

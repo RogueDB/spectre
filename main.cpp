@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -14,6 +15,8 @@
 
 namespace
 {
+    constexpr std::chrono::milliseconds kAnalysisIdleDelay{ 750 };
+
     void ensureWorkspaceIndexed(rogue::Workspace& ws)
     {
         if (ws.backgroundIndexer().workspaceRoot().empty())
@@ -76,11 +79,11 @@ int main(int argc, char* argv[])
     for (int i{ 1 }; i < argc; ++i)
     {
         const std::string_view arg{ argv[i] };
-        if (arg == "--swap-caps" || arg == "--swap-caps-esc")
+        if (arg == "--swap-caps")
         {
             cliSwapCaps = true;
         }
-        else if (arg == "--no-swap-caps" || arg == "--no-swap-caps-esc")
+        else if (arg == "--no-swap")
         {
             cliSwapCaps = false;
         }
@@ -120,6 +123,8 @@ int main(int argc, char* argv[])
         }
     }
 
+    compositor.refreshRepoAnalysis();
+
     if (!loadResult.m_warnings.empty())
     {
         rogue::Session::presentWarningsPopup(compositor, loadResult.m_warnings);
@@ -131,9 +136,11 @@ int main(int argc, char* argv[])
     compositor.getActiveWorkspace().renderWindows();
     compositor.compositeAndPresent();
 
+    bool needsRender{ false };
     bool running{ true };
     std::array<char, 4096> inputBuffer{};
     std::string pendingInput{};
+    auto lastInputTime{ std::chrono::steady_clock::now() };
 
     while (running)
     {
@@ -145,12 +152,23 @@ int main(int argc, char* argv[])
                 size = currentSize;
                 compositor.resize(size.rows, size.cols);
                 compositor.getActiveWorkspace().calculateLayout(0U, 0U, size.cols, size.rows);
+                needsRender = true;
             }
         }
 
-        const size_t bytesRead{ rogue::readTerminalBytes(inputBuffer.data(), inputBuffer.size(), 16) };
+        const int readTimeoutMs{
+            (!needsRender &&
+             !compositor.getUser().m_input.isInBracketedPaste() &&
+             !compositor.getRepoAnalysis().m_dirty &&
+             !(compositor.getActiveWorkspace().getLease().canAgentEdit() && compositor.getActiveWorkspace().getAgent()))
+                ? 250
+                : 16
+        };
+
+        const size_t bytesRead{ rogue::readTerminalBytes(inputBuffer.data(), inputBuffer.size(), readTimeoutMs) };
         if (bytesRead > 0ULL)
         {
+            lastInputTime = std::chrono::steady_clock::now();
             pendingInput.append(inputBuffer.data(), bytesRead);
             std::string_view sequence{ pendingInput };
             rogue::User& user{ compositor.getUser() };
@@ -179,6 +197,7 @@ int main(int argc, char* argv[])
                         {
                             bulkInsertPasteChunk(compositor, sequence.substr(0ULL, endPos));
                             sequence.remove_prefix(endPos);
+                            needsRender = true;
                         }
                     }
                     else
@@ -198,6 +217,7 @@ int main(int argc, char* argv[])
                         {
                             bulkInsertPasteChunk(compositor, sequence.substr(0ULL, safeLen));
                             sequence.remove_prefix(safeLen);
+                            needsRender = true;
                         }
                         break;
                     }
@@ -224,10 +244,12 @@ int main(int argc, char* argv[])
                 if (command.m_action == rogue::Action::Quit)
                 {
                     user.m_macros.stopRecording();
+                    needsRender = true;
                 }
 
                 if (command.m_action != rogue::Action::None)
                 {
+                    needsRender = true;
                     if (user.m_mode == rogue::Mode::Menu)
                     {
                         rogue::handleMenuCommand(compositor, command, scratchPreview);
@@ -269,13 +291,28 @@ int main(int argc, char* argv[])
             {
                 agent->stepOneEdit();
             }
+            needsRender = true;
         }
 
         if (!compositor.getUser().m_input.isInBracketedPaste())
         {
+            if (bytesRead == 0ULL && compositor.getRepoAnalysis().m_dirty)
+            {
+                const auto now{ std::chrono::steady_clock::now() };
+                if ((now - lastInputTime) >= kAnalysisIdleDelay)
+                {
+                    compositor.refreshRepoAnalysis();
+                    needsRender = true;
+                }
+            }
+
             session.tickAutosave(compositor);
-            activeWorkspace.renderWindows();
-            compositor.compositeAndPresent();
+            if (needsRender)
+            {
+                activeWorkspace.renderWindows();
+                compositor.compositeAndPresent();
+                needsRender = false;
+            }
         }
     }
 

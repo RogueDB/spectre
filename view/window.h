@@ -33,6 +33,13 @@ namespace rogue
         size_t m_visualAnchor{ 0ULL };
     };
 
+    struct GhostTextScope
+    {
+        std::string m_text{};
+        size_t m_parenBegin{ static_cast<size_t>(-1) };
+        size_t m_parenEnd{ static_cast<size_t>(-1) };
+    };
+
     class Window
     {
     public:
@@ -84,10 +91,20 @@ namespace rogue
         bool m_isVisualMode{ false };
         bool m_isVisualLineMode{ false };
 
-        // Window Metrics & Placeholders
+        // Window Metrics (updated from Compositor's RepoAnalysisState)
         float m_duplicatePercent{ 0.0f };
-        float m_cyclomaticComplexity{ 1.0f };
+        uint32_t m_cyclomaticComplexity{ 0U };
+        bool m_inFunction{ false };
+        std::string m_currentFunctionName{};
+        uint32_t m_functionComplexity{ 0U };
+        uint32_t m_functionCallDepth{ 0U };
+        bool m_functionCallDepthInfinite{ false };
         std::string m_searchMatchInfo{};
+
+        // Metrics cache keys (avoid re-scanning on unchanged frames)
+        uint64_t m_metricsGeneration{ 0ULL };
+        const Buffer* m_metricsBuffer{ nullptr };
+        size_t m_metricsCursorOffset{ static_cast<size_t>(-1) };
 
         ViewBuffer m_back{};
         bool m_isRecordingMacro{ false };
@@ -150,7 +167,10 @@ namespace rogue
 
         void clearHeaderRow(uint32_t headerForeground, uint32_t headerBackground);
         [[nodiscard]] std::string resolveDisplayPath() const;
+
         void computeCursorMetrics(size_t& outCurrentLine, size_t& outTotalLines, size_t& outCurrentColumn, size_t& outTotalColumns) const;
+        [[nodiscard]] uint32_t getCursorLineNumber() const noexcept;
+
         uint32_t blitHeaderText(std::string_view text, uint32_t startColumn, uint32_t foregroundColor, uint32_t backgroundColor);
 
         // Individual isolated components for testing and readability
@@ -160,8 +180,26 @@ namespace rogue
         void renderPhantomCursor(uint32_t screenRow, uint32_t visualColumn, bool isSecondary = false);
         [[nodiscard]] size_t advanceToScrollOffset(size_t scrollOffset, size_t& outCurrentLineNumber, bool& outIsContinuation) const;
 
+        // Ghost Text Scopes (supports nested calls inside parentheses)
+        void setGhostText(
+            std::string text,
+            size_t ghostOffset,
+            size_t parenBegin,
+            size_t parenEnd);
+        void pushGhostTextScope(
+            std::string text,
+            size_t parenBegin,
+            size_t parenEnd);
+        void clearGhostText() noexcept;
+        void notifyBufferEdit(
+            size_t editOffset,
+            size_t erasedBytes,
+            size_t insertedBytes) noexcept;
+        void syncGhostTextWithCursor(size_t cursorOffset) noexcept;
+
     private:
         Buffer* m_document;
+        std::vector<GhostTextScope> m_ghostTextStack{};
     };
 }
 

@@ -407,7 +407,7 @@ namespace rogue
             }
         }
 
-        // Section 3: Preview Pane (Centered on Target Line with Syntax Highlighting)
+        // Section 3: Preview Pane (Soft-Wrapped, Centered on Target Line, Preserving Per-Byte Styles)
         const MenuOption* sel{ model.selectedOption() };
         std::string previewTitle{ " [Preview] " };
         if (sel && !sel->m_targetPath.empty())
@@ -426,7 +426,7 @@ namespace rogue
         blitMenuText(buffer, screenCols, screenRows, y, previewX, previewTitle, ACCENT_BLUE, BACKGROUND, true, rightLimitCols);
 
         const Buffer* preview{ model.m_previewBuffer };
-        if (preview && preview->m_data.logicalSize() > 0ULL)
+        if (preview && preview->m_data.logicalSize() > 0ULL && previewWidth > 0U)
         {
             const size_t totalBytes{ preview->m_data.logicalSize() };
             const size_t targetLine{ (sel && sel->m_targetLine > 0ULL) ? sel->m_targetLine : 0ULL };
@@ -444,10 +444,24 @@ namespace rogue
                 ++byteIdx;
             }
 
-            for (uint32_t line{ 0U }; line < maxVisible && byteIdx < totalBytes; ++line)
+            auto fillPreviewRowBg = [&](const uint32_t rowY, const uint32_t bgColor) noexcept
+            {
+                if (bgColor == BACKGROUND || rowY >= screenRows) return;
+                for (uint32_t c{ 0U }; c < previewWidth && (previewX + c) < screenCols; ++c)
+                {
+                    const uint32_t bgIdx{ (rowY * screenCols) + previewX + c };
+                    if (bgIdx < buffer.m_background.size())
+                    {
+                        buffer.m_background[bgIdx] = bgColor;
+                    }
+                }
+            };
+
+            size_t visualRow{ 0ULL };
+            while (visualRow < maxVisible && byteIdx < totalBytes)
             {
                 const size_t thisLineNum{ currentLineNum };
-                const uint32_t screenR{ y + listStartOffset + line };
+                uint32_t screenR{ y + listStartOffset + static_cast<uint32_t>(visualRow) };
                 if (screenR >= screenRows) break;
 
                 const bool isMatchLine{ targetLine > 0ULL && thisLineNum == targetLine };
@@ -455,19 +469,11 @@ namespace rogue
                 const bool highlightFallback{ isMatchLine && !model.m_highlightTargetLineBg };
                 const uint32_t rowBg{ highlightBg ? PREVIEW_HIGHLIGHT_BACKGROUND : BACKGROUND };
 
-                if (rowBg != BACKGROUND)
-                {
-                    for (uint32_t c{ 0U }; c < previewWidth && (previewX + c) < screenCols; ++c)
-                    {
-                        const uint32_t bgIdx{ (screenR * screenCols) + previewX + c };
-                        if (bgIdx < buffer.m_background.size())
-                        {
-                            buffer.m_background[bgIdx] = rowBg;
-                        }
-                    }
-                }
+                fillPreviewRowBg(screenR, rowBg);
 
                 uint32_t col{ 0U };
+                bool outOfRows{ false };
+
                 while (byteIdx < totalBytes)
                 {
                     const size_t charByteOffset{ byteIdx };
@@ -485,17 +491,48 @@ namespace rogue
                     uint32_t spanWidth{ 1U };
                     if (cp == U'\t')
                     {
-                        spanWidth = kMenuTabStopWidth - (col % kMenuTabStopWidth);
+                        if (col >= previewWidth)
+                        {
+                            ++visualRow;
+                            screenR = y + listStartOffset + static_cast<uint32_t>(visualRow);
+                            if (visualRow >= maxVisible || screenR >= screenRows)
+                            {
+                                outOfRows = true;
+                                break;
+                            }
+                            col = 0U;
+                            fillPreviewRowBg(screenR, rowBg);
+                        }
+                        spanWidth = std::min(kMenuTabStopWidth - (col % kMenuTabStopWidth), previewWidth - col);
                     }
-                    else if (cp >= 0x80U)
+                    else
                     {
-                        const int32_t w{ utf8proc_charwidth(static_cast<utf8proc_int32_t>(cp)) };
-                        spanWidth = (w > 0) ? static_cast<uint32_t>(w) : 1U;
+                        if (cp >= 0x80U)
+                        {
+                            const int32_t w{ utf8proc_charwidth(static_cast<utf8proc_int32_t>(cp)) };
+                            spanWidth = (w > 0) ? static_cast<uint32_t>(w) : 1U;
+                        }
+
+                        if (col > 0U && (col + spanWidth) > previewWidth)
+                        {
+                            ++visualRow;
+                            screenR = y + listStartOffset + static_cast<uint32_t>(visualRow);
+                            if (visualRow >= maxVisible || screenR >= screenRows)
+                            {
+                                outOfRows = true;
+                                break;
+                            }
+                            col = 0U;
+                            fillPreviewRowBg(screenR, rowBg);
+                        }
                     }
 
                     const uint32_t rawFg{ preview->getForeground(static_cast<uint32_t>(charByteOffset)) };
                     const uint32_t baseFg{ (rawFg == 0U) ? FOREGROUND : rawFg };
                     const uint32_t fg{ (highlightFallback && baseFg == FOREGROUND) ? ACCENT_YELLOW : baseFg };
+
+                    const uint32_t rawBg{ preview->getBackground(static_cast<uint32_t>(charByteOffset)) };
+                    const uint32_t cellBg{ (rawBg != BACKGROUND) ? rawBg : rowBg };
 
                     const bool bold{ preview->isBold(static_cast<uint32_t>(charByteOffset)) || highlightFallback };
                     const bool italic{ preview->isItalic(static_cast<uint32_t>(charByteOffset)) };
@@ -505,12 +542,12 @@ namespace rogue
                     {
                         if ((col + w) < previewWidth && (previewX + col + w) < screenCols)
                         {
-                            const uint32_t idx{ ((screenR * screenCols) + previewX + col + w) };
+                            const uint32_t idx{ (screenR * screenCols) + previewX + col + w };
                             if (idx < buffer.m_codepoints.size())
                             {
                                 buffer.m_codepoints[idx] = (cp == U'\t' || w > 0U) ? U' ' : cp;
                                 buffer.m_foreground[idx] = fg;
-                                buffer.m_background[idx] = rowBg;
+                                buffer.m_background[idx] = cellBg;
 
                                 const size_t word{ idx / 64ULL };
                                 const uint64_t bit{ 1ULL << (idx % 64ULL) };
@@ -535,6 +572,9 @@ namespace rogue
                     }
                     col += spanWidth;
                 }
+
+                if (outOfRows) break;
+                ++visualRow;
             }
         }
         else

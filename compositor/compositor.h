@@ -18,6 +18,7 @@
 #include <unistd.h>
 #endif
 
+#include "algorithms/metrics.h"
 #include "actor/agent.h"
 #include "actor/user.h"
 #include "document/buffer.h"
@@ -85,6 +86,9 @@ namespace rogue
         bool m_graphMenuOpen{ false };
         Buffer m_graphPreviewBuffer{};
 
+        RepoAnalysisState m_repoAnalysis{};
+        CodeAnalysisViewState m_analysisMenuState{};
+        
         ViewBuffer m_physicalFront{};
         ViewBuffer m_physicalBack{};
         std::string m_renderBuffer{};
@@ -97,6 +101,15 @@ namespace rogue
         void resize(uint32_t newRows, uint32_t newColumns);
         void clear(uint32_t backgroundColor);
         void compositeAndPresent();
+        
+        using LanguageResolver = std::function<const TSLanguage*(std::string_view)>;
+
+        [[nodiscard]] RepoAnalysisState& getRepoAnalysis() noexcept { return m_repoAnalysis; }
+        [[nodiscard]] const RepoAnalysisState& getRepoAnalysis() const noexcept { return m_repoAnalysis; }
+
+        void invalidateRepoAnalysis() noexcept { m_repoAnalysis.m_dirty = true; }
+        bool refreshRepoAnalysis();
+        bool refreshRepoAnalysis(const LanguageResolver& resolveLanguage);
 
     private:
         void flushToTerminal();

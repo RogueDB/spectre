@@ -784,7 +784,7 @@ TEST(WorkspaceTest, RenderWindowsPropagatesMacroStateAndHelpBufferPreservesTags)
     EXPECT_EQ(user.m_tags.front().m_buffer, &helpBuf);
 }
 
-TEST(WorkspaceMultiCursorTest, MultiCursorEditCaptureCommitsIndividualNodesAndHandlesEdgeCases)
+TEST(WorkspaceMultiCursorTest, MultiCursorEditCaptureCommitsConsolidatedNodeAndHandlesEdgeCases)
 {
     auto noopJj = [](const std::filesystem::path&, const std::vector<std::string>&) -> rogue::JjCommandOutput
     {
@@ -804,7 +804,7 @@ TEST(WorkspaceMultiCursorTest, MultiCursorEditCaptureCommitsIndividualNodesAndHa
     EXPECT_EQ(ws.commitMultiCursorEditCapture(buf, &lastId), 0U);
     EXPECT_FALSE(lastId.has_value());
 
-    // Valid multi-cursor insert + backspace + delete-at-cursor across 3 lines
+    // Valid multi-cursor insert across 3 lines
     // Initial offsets: 0 ("aa"), 3 ("bb"), 6 ("cc")
     ws.beginMultiCursorEditCapture(
         buf,
@@ -840,9 +840,8 @@ TEST(WorkspaceMultiCursorTest, MultiCursorEditCaptureCommitsIndividualNodesAndHa
     const size_t nodesBefore{ ws.m_history.m_nodes.size() };
     const auto committedId{ ws.commitEditCapture(buf) };
     EXPECT_TRUE(committedId.has_value());
-    EXPECT_EQ(ws.m_history.m_nodes.size(), nodesBefore + 3ULL);
-    ASSERT_EQ(ws.getActiveWindow().m_undoBatchSizes.size(), 1ULL);
-    EXPECT_EQ(ws.getActiveWindow().m_undoBatchSizes.back(), 3U);
+    EXPECT_EQ(ws.m_history.m_nodes.size(), nodesBefore + 1ULL);
+    EXPECT_TRUE(ws.getActiveWindow().m_undoBatchSizes.empty());
 
     // No-op capture (unchanged text) commits 0 nodes
     ws.beginMultiCursorEditCapture(
@@ -856,7 +855,7 @@ TEST(WorkspaceMultiCursorTest, MultiCursorEditCaptureCommitsIndividualNodesAndHa
     EXPECT_EQ(ws.commitMultiCursorEditCapture(buf, &lastId), 0U);
     EXPECT_FALSE(lastId.has_value());
 
-    // Overlapping spans coalesce and invalid/out-of-bounds span falls back cleanly to single commit
+    // Overlapping spans coalesce and commit cleanly
     ws.beginMultiCursorEditCapture(
         buf,
         buf.m_data.toString(),
@@ -870,7 +869,7 @@ TEST(WorkspaceMultiCursorTest, MultiCursorEditCaptureCommitsIndividualNodesAndHa
     EXPECT_EQ(ws.commitMultiCursorEditCapture(buf, &lastId), 1U);
     EXPECT_TRUE(lastId.has_value());
 
-    // Out-of-bounds span triggers fallback to commitBufferChange
+    // Out-of-bounds span commits cleanly via commitBufferChange
     ws.beginMultiCursorEditCapture(
         buf,
         buf.m_data.toString(),
@@ -927,22 +926,21 @@ TEST(WorkspaceMultiCursorTest, EraseBehindAndEraseAtSpanTrackingAndUndoRedoCurso
     win.m_cursorIndex = 1ULL;
     win.m_secondaryCursors[0].m_offset = 4ULL;
 
-    EXPECT_EQ(ws.commitMultiCursorEditCapture(buf), 2U);
+    EXPECT_EQ(ws.commitMultiCursorEditCapture(buf), 1U);
 
-    // Undo both individual changes and verify multi-cursor offsets shift back cleanly
-    EXPECT_TRUE(ws.undoActiveBuffer());
+    // Single undo reverts the consolidated change and shifts multi-cursor offsets back cleanly
     EXPECT_TRUE(ws.undoActiveBuffer());
     EXPECT_EQ(buf.m_data.toString(), "ab12\ncd34\n");
     EXPECT_TRUE(win.hasMultipleCursors());
     EXPECT_LE(win.m_cursorIndex, buf.m_data.logicalSize());
     EXPECT_LE(win.m_secondaryCursors[0].m_offset, buf.m_data.logicalSize());
 
-    // Redo both changes restores edited text
-    EXPECT_TRUE(ws.redoActiveBuffer());
+    // Single redo restores edited text
     EXPECT_TRUE(ws.redoActiveBuffer());
     EXPECT_EQ(buf.m_data.toString(), "a2\nc4\n");
 
     // Mode-aware reconcileCursors(): preserves overlapping cursor in Mode::MultiCursor, merges in Mode::Normal
+    ASSERT_EQ(win.m_secondaryCursors.size(), 1ULL);
     win.m_secondaryCursors[0].m_offset = win.m_cursorIndex;
     user.m_mode = rogue::Mode::MultiCursor;
     ws.reconcileCursors();

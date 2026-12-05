@@ -7,9 +7,106 @@
 #include <utility>
 
 #include "algorithms/fuzzy_match.h"
+#include "algorithms/metrics.h"
 
 namespace rogue
 {
+	bool isCallableCompletionKind(const SymbolKind kind) noexcept
+    {
+        return kind == SymbolKind::Function || kind == SymbolKind::MemberFunction;
+    }
+
+    std::string extractFunctionParameterGhostText(const std::string_view detail)
+    {
+        auto flattenParams = [](const std::string_view raw) -> std::string {
+            std::string out;
+            out.reserve(raw.size());
+            bool prevSpace{ false };
+
+            for (const char ch : raw)
+            {
+                if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ')
+                {
+                    if (!out.empty() && !prevSpace)
+                    {
+                        out.push_back(' ');
+                        prevSpace = true;
+                    }
+                    continue;
+                }
+
+                if (ch == ',')
+                {
+                    while (!out.empty() && out.back() == ' ')
+                    {
+                        out.pop_back();
+                    }
+                    out.append(", ");
+                    prevSpace = true;
+                    continue;
+                }
+
+                if (prevSpace && !out.empty() && out.back() == ' ' && (ch == ')' || ch == '&' || ch == '*'))
+                {
+                    // Keep space before & or * if preceded by a type name (e.g. "Buffer&", "size_t&")
+                    if (ch == ')')
+                    {
+                        out.pop_back();
+                    }
+                }
+
+                out.push_back(ch);
+                prevSpace = false;
+            }
+
+            while (!out.empty() && (out.back() == ' ' || out.back() == ','))
+            {
+                out.pop_back();
+            }
+            return out;
+        };
+
+        if (detail.empty())
+        {
+            return "...";
+        }
+
+        const size_t openParen{ detail.find('(') };
+        if (openParen == std::string_view::npos)
+        {
+            return "...";
+        }
+
+        const std::string_view afterOpen{ detail.substr(openParen + 1ULL) };
+        int32_t depth{ 1 };
+        size_t closeRel{ std::string_view::npos };
+        for (size_t i{ 0ULL }; i < afterOpen.size(); ++i)
+        {
+            if (afterOpen[i] == '(')
+            {
+                ++depth;
+            }
+            else if (afterOpen[i] == ')')
+            {
+                --depth;
+                if (depth == 0)
+                {
+                    closeRel = i;
+                    break;
+                }
+            }
+        }
+
+        const std::string_view paramSlice{
+            (closeRel != std::string_view::npos)
+                ? afterOpen.substr(0ULL, closeRel)
+                : afterOpen
+        };
+
+        const std::string flattened{ flattenParams(paramSlice) };
+        return flattened.empty() ? std::string{ "..." } : flattened;
+    }
+
     bool scoreCompletionPrefix(
         const std::string_view prefix,
         const std::string_view candidateName,
@@ -175,6 +272,13 @@ namespace rogue
 
             const int32_t totalScore{ computeCompletionScore(tier, matchScore, inheritanceDepth) };
             const std::string key{ makeDedupKey(name, kind, ownerType) };
+            const bool isCallable{ isCallableCompletionKind(kind) };
+            const std::string computedInsertText{
+                isCallable ? (std::string(name) + "()") : std::string(name)
+            };
+            const std::string computedGhostText{
+                isCallable ? extractFunctionParameterGhostText(detail) : std::string{}
+            };
 
             const auto it{ dedupMap.find(key) };
             if (it != dedupMap.end())
@@ -193,6 +297,8 @@ namespace rogue
                 };
                 if (shouldReplace)
                 {
+                    existing.m_insertText = computedInsertText;
+                    existing.m_ghostText = computedGhostText;
                     existing.m_detail = std::string(detail);
                     existing.m_filePath = std::string(filePath);
                     existing.m_tier = tier;
@@ -205,7 +311,8 @@ namespace rogue
 
             CompletionItem item;
             item.m_label = std::string(name);
-            item.m_insertText = std::string(name);
+            item.m_insertText = computedInsertText;
+            item.m_ghostText = computedGhostText;
             item.m_detail = std::string(detail);
             item.m_ownerType = std::string(ownerType);
             item.m_filePath = std::string(filePath);

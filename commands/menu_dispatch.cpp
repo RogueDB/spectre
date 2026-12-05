@@ -11,6 +11,7 @@
 #include "actor/movement.h"
 #include "command_utilities.h"
 #include "editor_commands.h"
+#include "menus/analysis_menu.h"
 #include "menus/graph_menu.h"
 #include "replace_workflow.h"
 
@@ -185,6 +186,37 @@ namespace rogue
             win.m_preferredColumn = buf->m_savedPreferredColumn;
             win.snapScrollOffset(win.m_cursorIndex);
         }
+        
+        void closeSelectedFindBuffer(
+            Compositor& compositor,
+            MenuSession& session,
+            Buffer& scratchPreview)
+        {
+            auto* findBufSrc{ std::get_if<FindBufferSource>(&session.m_source) };
+            if (!findBufSrc) return;
+
+            MenuModel& model{ session.m_model };
+            const MenuOption* sel{ model.selectedOption() };
+            if (!sel || sel->m_targetPath.empty()) return;
+
+            Workspace& ws{ compositor.getActiveWorkspace() };
+            Buffer* targetBuf{ ws.findBufferByPath(sel->m_targetPath) };
+            if (!targetBuf) return;
+
+            const size_t prevIndex{ model.m_selectedIndex };
+
+            // Clear preview pointer before destroying targetBuf in case it points directly to it
+            model.m_previewBuffer = nullptr;
+            ws.commitEditCapture(*targetBuf);
+            ws.closeBuffer(targetBuf);
+            compositor.getUser().syncTagsWithBuffers(ws.m_openBuffers, &ws.getDefaultBuffer());
+
+            findBufSrc->m_openBuffers = ws.m_openBuffers;
+            session.refresh();
+            model.m_selectedIndex = prevIndex;
+            model.clampSelection();
+            refreshPreviewForMenu(compositor, scratchPreview);
+        }
     } // namespace
 
     void refreshGraphMenuPreview(Compositor& compositor)
@@ -319,6 +351,12 @@ namespace rogue
 
         if (refreshReplacePreview(compositor, scratchPreview)) return;
 
+        if (std::holds_alternative<CodeAnalysisSource>(session.m_source))
+        {
+            refreshCodeAnalysisPreview(compositor.getActiveWorkspace(), session, scratchPreview);
+            return;
+        }
+
         if (sel->m_targetPath.empty())
         {
             uint32_t slot{ 0U };
@@ -377,10 +415,33 @@ namespace rogue
             acceptNewFileMenu(compositor, session, scratchPreview);
             return;
         }
+        
+        std::string overrideTargetPath{};
+        size_t overrideTargetLine{ 0ULL };
+        if (auto* analysisSrc{ std::get_if<CodeAnalysisSource>(&session.m_source) })
+        {
+            if (analysisSrc->toggleExpandAt(session.m_model.m_selectedIndex))
+            {
+                const size_t keepIdx{ session.m_model.m_selectedIndex };
+                session.refresh();
+                if (!session.m_model.m_options.empty())
+                {
+                    session.m_model.m_selectedIndex = std::min(keepIdx, session.m_model.m_options.size() - 1UL);
+                }
+                saveCodeAnalysisViewState(session, compositor.m_analysisMenuState);
+                refreshPreviewForMenu(compositor, scratchPreview);
+                return;
+            }
+
+            saveCodeAnalysisViewState(session, compositor.m_analysisMenuState);
+            static_cast<void>(analysisSrc->resolveJumpTarget(
+                session.m_model.m_selectedIndex, overrideTargetPath, overrideTargetLine));
+        }
 
         const MenuOption* sel{ session.m_model.selectedOption() };
-        const std::string targetPath{ sel ? sel->m_targetPath : std::string{} };
-        const size_t targetLine{ sel ? sel->m_targetLine : 0ULL };
+        const std::string targetPath{ !overrideTargetPath.empty() ? overrideTargetPath : (sel ? sel->m_targetPath : std::string{}) };
+        const size_t targetLine{ !overrideTargetPath.empty() ? overrideTargetLine : (sel ? sel->m_targetLine : 0ULL) };
+
         const bool isMacroSelection{
             sel != nullptr && targetPath.empty() && targetLine < MacroBank::kSlotCount
         };
@@ -563,6 +624,7 @@ namespace rogue
             }
             else
             {
+                saveCodeAnalysisViewState(session, compositor.m_analysisMenuState);
                 session.close();
                 user.m_mode = Mode::Normal;
                 scratchPreview.clear();
@@ -572,12 +634,20 @@ namespace rogue
 
         if (model.m_mode == InputMode::Normal)
         {
-            if (cmd.m_action == Action::InsertMode || cmd.m_action == Action::InsertModeAppend)
+            if (cmd.m_action == Action::InsertMode ||
+                cmd.m_action == Action::InsertModeAppend ||
+                cmd.m_action == Action::SearchBuffer)
             {
                 model.m_mode = InputMode::Insert;
             }
+            else if (cmd.m_action == Action::DeleteAtCursor &&
+                     std::holds_alternative<FindBufferSource>(session.m_source))
+            {
+                closeSelectedFindBuffer(compositor, session, scratchPreview);
+            }
             else if (cmd.m_action == Action::Quit)
             {
+                saveCodeAnalysisViewState(session, compositor.m_analysisMenuState);
                 session.close();
                 user.m_mode = Mode::Normal;
                 scratchPreview.clear();

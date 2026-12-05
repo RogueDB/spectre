@@ -1,5 +1,7 @@
 #include "compositor/compositor.h"
 #include <cerrno>
+#include <fstream>
+#include <unordered_set>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -29,6 +31,30 @@ namespace rogue
 {
     namespace
     {
+        [[nodiscard]] bool shouldSkipAnalysisDir(const std::string_view name) noexcept
+        {
+            return name == ".git" || name == ".jj" || name == "node_modules" ||
+                   name == "build" || name == "out" || name.starts_with("bazel-");
+        }
+
+        [[nodiscard]] bool readFileNormalized(const std::filesystem::path& path, std::string& out)
+        {
+            std::error_code ec{};
+            const uint64_t size{ std::filesystem::file_size(path, ec) };
+            if (ec) return false;
+
+            std::ifstream in{ path, std::ios::binary };
+            if (!in.is_open()) return false;
+
+            out.resize(static_cast<size_t>(size));
+            if (size > 0ULL)
+            {
+                in.read(out.data(), static_cast<std::streamsize>(size));
+                out.resize(static_cast<size_t>(in.gcount()));
+            }
+            std::erase(out, '\r');
+            return true;
+        }
         [[nodiscard]] inline char32_t sanitizeTerminalCodepoint(const char32_t cp) noexcept
         {
             // Replace C0 controls (0x00..0x1F), DEL (0x7F), C1 controls (0x80..0x9F), surrogates, & out-of-range
@@ -194,22 +220,113 @@ namespace rogue
             }
         }
     } // namespace
+    
+    bool Compositor::refreshRepoAnalysis()
+    {
+        return refreshRepoAnalysis(Workspace::resolveTreeSitterLanguageForPath);
+    }
+
+    bool Compositor::refreshRepoAnalysis(const LanguageResolver& resolveLanguage)
+    {
+        if (!resolveLanguage || m_workspaces.empty()) return false;
+
+        const Workspace& activeWs{ getActiveWorkspace() };
+        const std::string rootDir{ activeWs.activeDirectory() };
+        if (rootDir.empty()) return false;
+
+        // Index open buffers so live edits override disk contents
+        std::unordered_map<std::string, const Buffer*> openByKey{};
+        for (const auto& wsPtr : m_workspaces)
+        {
+            if (!wsPtr) continue;
+            for (const Buffer* buf : wsPtr->m_openBuffers)
+            {
+                if (!buf || buf->m_filePath.empty()) continue;
+                const std::string key{ normalizeRelativePath(buf->m_filePath, rootDir) };
+                if (!key.empty()) openByKey.emplace(key, buf);
+            }
+        }
+
+        std::vector<FileAnalysisResult> fileResults{};
+        std::unordered_set<std::string> analyzedKeys{};
+
+        std::error_code ec{};
+        const std::filesystem::path rootPath{ rootDir };
+        if (std::filesystem::exists(rootPath, ec) && !ec)
+        {
+            std::filesystem::recursive_directory_iterator it{
+                rootPath,
+                std::filesystem::directory_options::skip_permission_denied,
+                ec
+            };
+            const std::filesystem::recursive_directory_iterator end{};
+
+            for (; !ec && it != end; it.increment(ec))
+            {
+                const std::filesystem::path entryPath{ it->path() };
+                if (it->is_directory(ec))
+                {
+                    if (shouldSkipAnalysisDir(entryPath.filename().string()))
+                    {
+                        it.disable_recursion_pending();
+                    }
+                    continue;
+                }
+                if (!it->is_regular_file(ec)) continue;
+
+                const std::string key{ normalizeRelativePath(entryPath.string(), rootDir) };
+                if (key.empty() || !analyzedKeys.insert(key).second) continue;
+
+                const TSLanguage* lang{ resolveLanguage(key) };
+                if (!lang) continue;
+
+                if (const auto openIt{ openByKey.find(key) }; openIt != openByKey.end())
+                {
+                    const std::string text{ openIt->second->m_data.toString() };
+                    fileResults.push_back(analyzeSource(key, text, lang, m_repoAnalysis.m_config));
+                }
+                else
+                {
+                    std::string diskText{};
+                    if (readFileNormalized(entryPath, diskText))
+                    {
+                        fileResults.push_back(analyzeSource(key, diskText, lang, m_repoAnalysis.m_config));
+                    }
+                }
+            }
+        }
+
+        // Also include any open buffers outside the walked tree
+        for (const auto& [key, buf] : openByKey)
+        {
+            if (!analyzedKeys.insert(key).second) continue;
+            const TSLanguage* lang{ resolveLanguage(key) };
+            if (!lang) continue;
+            const std::string text{ buf->m_data.toString() };
+            fileResults.push_back(analyzeSource(key, text, lang, m_repoAnalysis.m_config));
+        }
+
+        m_repoAnalysis.setResult(rootDir, aggregateRepoAnalysis(std::move(fileResults), m_repoAnalysis.m_config));
+        return true;
+    }
 
     Compositor::Compositor(const int32_t outputFd, const std::string_view initialDirectory)
         : m_outputFd(outputFd)
     {
         Workspace& ws{ *m_workspaces.emplace_back(std::make_unique<Workspace>(initialDirectory)) };
         ws.attachUser(&m_user);
+        ws.attachRepoAnalysis(&m_repoAnalysis);
         m_activeWorkspaceIndex = 0ULL;
     }
 
     Workspace& Compositor::addWorkspace(const std::string_view workingDirectory)
     {
         Workspace& ws{ *m_workspaces.emplace_back(std::make_unique<Workspace>(workingDirectory)) };
+        ws.attachRepoAnalysis(&m_repoAnalysis);
         return ws;
     }
 
-bool Compositor::setActiveWorkspace(const size_t index) noexcept
+	bool Compositor::setActiveWorkspace(const size_t index) noexcept
     {
         if (index >= m_workspaces.size()) return false;
         if (index == m_activeWorkspaceIndex) return true;
@@ -230,6 +347,10 @@ bool Compositor::setActiveWorkspace(const size_t index) noexcept
         m_workspaces[m_activeWorkspaceIndex]->attachUser(nullptr);
         m_activeWorkspaceIndex = index;
         m_workspaces[m_activeWorkspaceIndex]->attachUser(&m_user);
+        if (m_repoAnalysis.m_rootDirectory != m_workspaces[m_activeWorkspaceIndex]->activeDirectory())
+        {
+            invalidateRepoAnalysis();
+        }
         return true;
     }
 
@@ -275,6 +396,10 @@ bool Compositor::setActiveWorkspace(const size_t index) noexcept
             }
         }
         nextActive->attachUser(&m_user);
+        if (m_repoAnalysis.m_rootDirectory != m_workspaces[m_activeWorkspaceIndex]->activeDirectory())
+        {
+            invalidateRepoAnalysis();
+        }
         return true;
     }
 
@@ -416,6 +541,76 @@ bool Compositor::setActiveWorkspace(const size_t index) noexcept
     {
         if (m_rows == 0U || m_columns == 0U || m_renderBuffer.empty()) return;
 
+        const uint64_t totalCells{ static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(m_columns) };
+        bool anyCellChanged{ false };
+
+        uint64_t scanIdx{ 0ULL };
+#if defined(__AVX2__)
+        while (scanIdx + 8ULL <= totalCells)
+        {
+            const __m256i bCp{ _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&m_physicalBack.m_codepoints[scanIdx])) };
+            const __m256i fCp{ _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&m_physicalFront.m_codepoints[scanIdx])) };
+            const __m256i diffCp{ _mm256_xor_si256(bCp, fCp) };
+
+            const __m256i bForeground{ _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&m_physicalBack.m_foreground[scanIdx])) };
+            const __m256i fForeground{ _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&m_physicalFront.m_foreground[scanIdx])) };
+            const __m256i diffForeground{ _mm256_xor_si256(bForeground, fForeground) };
+
+            const __m256i bBackground{ _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&m_physicalBack.m_background[scanIdx])) };
+            const __m256i fBackground{ _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&m_physicalFront.m_background[scanIdx])) };
+            const __m256i diffBackground{ _mm256_xor_si256(bBackground, fBackground) };
+
+            const __m256i diffAll{ _mm256_or_si256(_mm256_or_si256(diffCp, diffForeground), diffBackground) };
+
+            const uint64_t wordIndex{ scanIdx >> 6ULL };
+            const uint32_t bitOffset{ static_cast<uint32_t>(scanIdx & 63ULL) };
+
+            uint64_t styleDiff{
+                (m_physicalBack.m_bold[wordIndex] ^ m_physicalFront.m_bold[wordIndex]) |
+                (m_physicalBack.m_italic[wordIndex] ^ m_physicalFront.m_italic[wordIndex]) |
+                (m_physicalBack.m_underline[wordIndex] ^ m_physicalFront.m_underline[wordIndex])
+            };
+
+            uint64_t mask8{ styleDiff >> bitOffset };
+            if (bitOffset > 56U && (wordIndex + 1ULL < m_physicalBack.m_bold.size()))
+            {
+                const uint64_t nextStyleDiff{
+                    (m_physicalBack.m_bold[wordIndex + 1ULL] ^ m_physicalFront.m_bold[wordIndex + 1ULL]) |
+                    (m_physicalBack.m_italic[wordIndex + 1ULL] ^ m_physicalFront.m_italic[wordIndex + 1ULL]) |
+                    (m_physicalBack.m_underline[wordIndex + 1ULL] ^ m_physicalFront.m_underline[wordIndex + 1ULL])
+                };
+                mask8 |= (nextStyleDiff << (64U - bitOffset));
+            }
+            mask8 &= 0xFFULL;
+
+            if (!_mm256_testz_si256(diffAll, diffAll) || mask8 != 0ULL)
+            {
+                anyCellChanged = true;
+                break;
+            }
+            scanIdx += 8ULL;
+        }
+#endif
+        while (!anyCellChanged && scanIdx < totalCells)
+        {
+            const uint64_t currentWord{ scanIdx >> 6ULL };
+            const uint64_t currentBit{ 1ULL << (scanIdx & 63ULL) };
+
+            if ((m_physicalBack.m_codepoints[scanIdx] != m_physicalFront.m_codepoints[scanIdx]) ||
+                (m_physicalBack.m_foreground[scanIdx] != m_physicalFront.m_foreground[scanIdx]) ||
+                (m_physicalBack.m_background[scanIdx] != m_physicalFront.m_background[scanIdx]) ||
+                ((m_physicalBack.m_bold[currentWord] & currentBit) != (m_physicalFront.m_bold[currentWord] & currentBit)) ||
+                ((m_physicalBack.m_italic[currentWord] & currentBit) != (m_physicalFront.m_italic[currentWord] & currentBit)) ||
+                ((m_physicalBack.m_underline[currentWord] & currentBit) != (m_physicalFront.m_underline[currentWord] & currentBit)))
+            {
+                anyCellChanged = true;
+                break;
+            }
+            ++scanIdx;
+        }
+
+        if (!anyCellChanged) return;
+
         char* out{ m_renderBuffer.data() };
 
         auto writeBytes = [&out](const char* source, const size_t length)
@@ -442,7 +637,6 @@ bool Compositor::setActiveWorkspace(const size_t index) noexcept
         int32_t cursorRow{ -1 };
         int32_t cursorCol{ -1 };
 
-        const uint64_t totalCells{ static_cast<uint64_t>(m_rows) * static_cast<uint64_t>(m_columns) };
         constexpr char32_t kWideTrailSentinel{ 0xFFFFFFFEU };
 
         auto isWideLeadInBack = [&](const uint64_t cellIdx) noexcept -> bool

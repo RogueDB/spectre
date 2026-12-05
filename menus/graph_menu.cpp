@@ -19,6 +19,51 @@ namespace rogue
         {
             return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
         }
+        
+        [[nodiscard]] bool startsWithCaseInsensitive(const std::string_view text, const std::string_view prefix) noexcept
+        {
+            if (prefix.size() > text.size()) return false;
+            for (size_t i{ 0ULL }; i < prefix.size(); ++i)
+            {
+                if (toLowerAscii(text[i]) != toLowerAscii(prefix[i])) return false;
+            }
+            return true;
+        }
+
+        [[nodiscard]] bool containsCaseInsensitive(const std::string_view text, const std::string_view needle) noexcept
+        {
+            if (needle.empty()) return true;
+            if (needle.size() > text.size()) return false;
+            for (size_t i{ 0ULL }; i + needle.size() <= text.size(); ++i)
+            {
+                if (startsWithCaseInsensitive(text.substr(i, needle.size()), needle)) return true;
+            }
+            return false;
+        }
+
+        [[nodiscard]] uint32_t scoreRevisionId(const std::string_view revisionId, const std::string_view query) noexcept
+        {
+            if (query.empty() || revisionId.empty()) return 0U;
+
+            const bool revHasHash{ revisionId.front() == '#' };
+            const std::string_view bareRev{ revHasHash ? revisionId.substr(1ULL) : revisionId };
+            const bool queryHasHash{ query.front() == '#' };
+            const std::string_view bareQuery{ queryHasHash ? query.substr(1ULL) : query };
+
+            if (bareQuery.empty()) return (queryHasHash && revHasHash) ? 50U : 0U;
+
+            if (queryHasHash)
+            {
+                if (revisionId.size() == query.size() && startsWithCaseInsensitive(revisionId, query)) return 1000U;
+                if (startsWithCaseInsensitive(revisionId, query)) return 600U;
+                return 0U;
+            }
+
+            if (bareRev.size() == bareQuery.size() && startsWithCaseInsensitive(bareRev, bareQuery)) return 1000U;
+            if (startsWithCaseInsensitive(bareRev, bareQuery)) return 500U;
+            if (containsCaseInsensitive(bareRev, bareQuery)) return 200U;
+            return 0U;
+        }
 
         [[nodiscard]] std::string summarizeChange(
             const std::string& fileKey,
@@ -98,7 +143,7 @@ namespace rogue
             {
                 if (c == activeCol)
                 {
-                    rail += isCurrent ? "@" : "○";
+                    rail += isCurrent ? "@" : "│";
                 }
                 else if (lanesOnRow[c].has_value())
                 {
@@ -185,8 +230,11 @@ namespace rogue
             const size_t minConn{ *minIt };
             const size_t maxConn{ *maxIt };
             const bool hasHoriz{ minConn < maxConn };
-            const size_t numCols{ std::max(lanesOnRow.size(), lanes.size()) };
 
+            // Linear edges stay single-line; only emit a second connector row on forks/merges
+            if (!hasHoriz) return {};
+
+            const size_t numCols{ std::max(lanesOnRow.size(), lanes.size()) };
             std::string connector{};
             connector.reserve(numCols * 4ULL);
 
@@ -194,8 +242,8 @@ namespace rogue
             {
                 const bool up{ c < lanesOnRow.size() && lanesOnRow[c].has_value() };
                 const bool down{ c < lanes.size() && lanes[c].has_value() };
-                const bool left{ hasHoriz && c > minConn && c <= maxConn };
-                const bool right{ hasHoriz && c >= minConn && c < maxConn };
+                const bool left{ c > minConn && c <= maxConn };
+                const bool right{ c >= minConn && c < maxConn };
 
                 connector += boxDrawingGlyph(up, down, left, right);
                 if ((c + 1ULL) < numCols)
@@ -474,21 +522,56 @@ namespace rogue
             : ("History @ " + graph.m_baseCommitId.substr(0ULL, std::min<size_t>(10ULL, graph.m_baseCommitId.size())));
         model.m_rows.clear();
 
-        // Rank file subtrees by fuzzy filter match, keeping activeFileKey first on ties
+        const std::string_view query{ model.m_fileFilterQuery };
+
+        // Precompute best change-ID match score per file root in O(N) when filtering
+        std::unordered_map<uint64_t, uint32_t> bestRevScoreByRoot{};
+        if (!query.empty())
+        {
+            for (const auto& [_, sub] : graph.m_files)
+            {
+                const std::string rootRev{ formatStateHashHex(sub.m_baseHash, 8ULL) };
+                if (const uint32_t s{ scoreRevisionId(rootRev, query) }; s > 0U)
+                {
+                    bestRevScoreByRoot[sub.m_rootNodeId] = std::max(bestRevScoreByRoot[sub.m_rootNodeId], s);
+                }
+            }
+
+            for (size_t id{ 1ULL }; id < graph.m_nodes.size(); ++id)
+            {
+                const uint64_t nodeId{ static_cast<uint64_t>(id) };
+                const std::string revId{ "#" + std::to_string(nodeId) };
+                const uint32_t s{ scoreRevisionId(revId, query) };
+                if (s == 0U) continue;
+
+                const auto rootId{ graph.fileRootOfNode(nodeId) };
+                if (rootId.has_value() && *rootId != nodeId && !graph.lineageToNode(nodeId).empty())
+                {
+                    bestRevScoreByRoot[*rootId] = std::max(bestRevScoreByRoot[*rootId], s);
+                }
+            }
+        }
+
+        // Rank file subtrees by filename match or change-ID match, keeping activeFileKey first on ties
         struct RankedFile
         {
             std::string m_key{};
             uint32_t m_score{ 0U };
             bool m_isActive{ false };
+            bool m_filterNodesByRev{ false };
         };
 
         std::vector<RankedFile> matchedFiles{};
-        for (const auto& [fileKey, _] : graph.m_files)
+        for (const auto& [fileKey, sub] : graph.m_files)
         {
-            const uint32_t score{ scoreFuzzyFilename(fileKey, model.m_fileFilterQuery) };
-            if (score > 0U)
+            const uint32_t fileScore{ scoreFuzzyFilename(fileKey, query) };
+            if (fileScore > 0U)
             {
-                matchedFiles.push_back(RankedFile{ fileKey, score, fileKey == activeFileKey });
+                matchedFiles.push_back(RankedFile{ fileKey, fileScore, fileKey == activeFileKey, false });
+            }
+            else if (const auto it{ bestRevScoreByRoot.find(sub.m_rootNodeId) }; it != bestRevScoreByRoot.end())
+            {
+                matchedFiles.push_back(RankedFile{ fileKey, it->second, fileKey == activeFileKey, true });
             }
         }
 
@@ -497,6 +580,9 @@ namespace rogue
             if (a.m_isActive != b.m_isActive) return a.m_isActive;
             return a.m_key < b.m_key;
         });
+
+        uint32_t bestRevMatchScore{ 0U };
+        std::optional<size_t> bestRevMatchRowIdx{};
 
         std::unordered_map<uint64_t, std::vector<uint64_t>> filteredParents{};
         for (const RankedFile& rf : matchedFiles)
@@ -511,6 +597,39 @@ namespace rogue
             std::vector<std::optional<uint64_t>> lanes{};
             for (const uint64_t id : visibleIds)
             {
+                const bool isCurrent{ id == sub->m_currentNodeId };
+                const bool isRoot{ id == sub->m_rootNodeId };
+                const std::string revisionId{
+                    isRoot ? formatStateHashHex(sub->m_baseHash, 8ULL) : ("#" + std::to_string(id))
+                };
+
+                if (rf.m_filterNodesByRev)
+                {
+                    const uint32_t revScore{ scoreRevisionId(revisionId, query) };
+                    if (revScore == 0U) continue;
+
+                    if (revScore > bestRevMatchScore)
+                    {
+                        bestRevMatchScore = revScore;
+                        bestRevMatchRowIdx = model.m_rows.size();
+                    }
+
+                    const std::vector<uint64_t>& parents{ filteredParents[id] };
+                    GraphRow row{};
+                    row.m_nodeId = id;
+                    row.m_fileKey = rf.m_key;
+                    row.m_revisionId = revisionId;
+                    row.m_graphRail = isCurrent ? "@ " : "│ ";
+                    row.m_connectorRail.clear();
+                    row.m_summary = summarizeChange(rf.m_key, graph.m_nodes[id], isRoot, parents.size());
+                    row.m_parents = graph.parentsOf(id);
+                    row.m_isCurrent = isCurrent;
+                    row.m_isRoot = isRoot;
+                    row.m_selected = prevSelected.contains(id);
+                    model.m_rows.push_back(std::move(row));
+                    continue;
+                }
+
                 std::optional<size_t> existingCol{};
                 for (size_t c{ 0ULL }; c < lanes.size(); ++c)
                 {
@@ -550,15 +669,11 @@ namespace rogue
                 }
 
                 const std::vector<uint64_t>& parents{ filteredParents[id] };
-                const bool isCurrent{ id == sub->m_currentNodeId };
-                const bool isRoot{ id == sub->m_rootNodeId };
 
                 GraphRow row{};
                 row.m_nodeId = id;
                 row.m_fileKey = rf.m_key;
-                row.m_revisionId = isRoot
-                    ? formatStateHashHex(sub->m_baseHash, 8ULL)
-                    : ("#" + std::to_string(id));
+                row.m_revisionId = revisionId;
                 row.m_graphRail = buildNodeRail(lanes, col, isCurrent);
                 row.m_connectorRail = advanceLanesAndBuildConnector(lanes, col, parents);
                 row.m_summary = summarizeChange(rf.m_key, graph.m_nodes[id], isRoot, parents.size());
@@ -571,20 +686,27 @@ namespace rogue
             }
         }
 
-        // Restore cursor to previous vertex or active file's current head
+        // Restore cursor: prefer exact/best change-ID match when filtering by ID, otherwise previous vertex or head
         model.m_cursor = 0ULL;
-        uint64_t targetId{ prevCursorId };
-        if (targetId == kNoHistoryNode && !activeFileKey.empty())
+        if (bestRevMatchRowIdx.has_value() && bestRevMatchScore >= 500U)
         {
-            targetId = graph.currentNodeOfFile(activeFileKey).value_or(kNoHistoryNode);
+            model.m_cursor = *bestRevMatchRowIdx;
         }
-
-        for (size_t i{ 0ULL }; i < model.m_rows.size(); ++i)
+        else
         {
-            if (model.m_rows[i].m_nodeId == targetId)
+            uint64_t targetId{ prevCursorId };
+            if (targetId == kNoHistoryNode && !activeFileKey.empty())
             {
-                model.m_cursor = i;
-                break;
+                targetId = graph.currentNodeOfFile(activeFileKey).value_or(kNoHistoryNode);
+            }
+
+            for (size_t i{ 0ULL }; i < model.m_rows.size(); ++i)
+            {
+                if (model.m_rows[i].m_nodeId == targetId)
+                {
+                    model.m_cursor = i;
+                    break;
+                }
             }
         }
 

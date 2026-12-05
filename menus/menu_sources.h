@@ -1,11 +1,15 @@
 #ifndef MENUS_MENU_SOURCES_H
 #define MENUS_MENU_SOURCES_H
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
+#include "algorithms/metrics.h"
 #include "document/buffer.h"
 #include "intelligence/symbol_lookup.h"
 #include "view/menu_model.h"
@@ -21,7 +25,7 @@ namespace rogue
         std::vector<SymbolLookupMatch> m_matches{};
         void refresh(MenuModel& model) const;
     };
-    
+
     struct NewFileSource
     {
         std::string m_rootDir{ "." };
@@ -97,6 +101,43 @@ namespace rogue
         void refresh(MenuModel& model) const;
     };
 
+    enum class AnalysisNodeKind : uint8_t
+    {
+        Repo = 0,
+        Folder,
+        File,
+        Function
+    };
+
+    struct AnalysisRowMeta
+    {
+        AnalysisNodeKind m_kind{ AnalysisNodeKind::Repo };
+        std::string m_nodeKey{};      // "repo", "dir:actor", "file:actor/input.cpp", "fn:..."
+        std::string m_folderPrefix{}; // e.g. "actor/" for Folder rows
+        size_t m_fileIndex{ 0ULL };
+        size_t m_functionIndex{ 0ULL };
+    };
+
+    struct CodeAnalysisViewState
+    {
+        std::unordered_set<std::string> m_expandedKeys{ "repo" };
+        std::string m_query{};
+        std::string m_selectedNodeKey{};
+        size_t m_selectedIndex{ 0ULL };
+    };
+
+    struct CodeAnalysisSource
+    {
+        const RepoAnalysisState* m_analysis{ nullptr };
+        std::string m_rootDir{ "." };
+        std::unordered_set<std::string> m_expandedKeys{ "repo" }; // Repo starts expanded
+        mutable std::vector<AnalysisRowMeta> m_visibleRows{};
+
+        void refresh(MenuModel& model) const;
+        [[nodiscard]] bool toggleExpandAt(size_t rowIndex);
+        [[nodiscard]] bool resolveJumpTarget(size_t rowIndex, std::string& outPath, size_t& outLine) const;
+    };
+
     using ActiveMenuSource = std::variant<
         std::monostate,
         FindFileSource,
@@ -110,7 +151,8 @@ namespace rogue
         SelectTagSource,
         SelectMacroSource,
         NewFileSource,
-        SymbolLookupSource>;
+        SymbolLookupSource,
+        CodeAnalysisSource>;
 
     struct MenuSession
     {

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "document/buffer.h"
 #include "intelligence/completion_engine.h"
@@ -20,10 +21,35 @@ namespace rogue
         bool m_growUpward{ false };
     };
 
+    struct ParameterHintFrame
+    {
+        std::string m_functionName{};
+        std::string m_parameters{};
+        const Buffer* m_buffer{ nullptr };
+        size_t m_parenBegin{ static_cast<size_t>(-1) };
+    };
+
+    struct ParameterHintStack
+    {
+        std::vector<ParameterHintFrame> m_frames{};
+
+        [[nodiscard]] bool empty() const noexcept { return m_frames.empty(); }
+
+        [[nodiscard]] const ParameterHintFrame* activeFrame() const noexcept
+        {
+            return m_frames.empty() ? nullptr : &m_frames.back();
+        }
+
+        void clear() noexcept;
+        void pushOrReplace(ParameterHintFrame frame);
+        void syncWithBufferAndCursor(const Buffer& buffer, size_t cursorByteOffset) noexcept;
+    };
+
     struct CompletionPopupState
     {
         bool m_active{ false };
         CompletionResult m_result{};
+        ParameterHintStack m_parameterHints{};
         size_t m_selectedIndex{ 0ULL };
         size_t m_scrollOffset{ 0ULL };
         size_t m_maxVisibleRows{ 8ULL };
@@ -35,6 +61,22 @@ namespace rogue
         const CompletionPopupState& state,
         size_t maxWidth,
         size_t visibleRows,
+        Buffer& outBuffer);
+
+    // Geometry & styled rendering for active parameter-hint popup frame
+    [[nodiscard]] PopupRect computeParameterHintPopupRect(
+        const ParameterHintFrame& frame,
+        uint32_t anchorX,
+        uint32_t anchorY,
+        uint32_t layoutX,
+        uint32_t layoutY,
+        uint32_t layoutWidth,
+        uint32_t layoutHeight);
+
+    void renderParameterHintPopupBuffer(
+        const ParameterHintFrame& frame,
+        size_t maxWidth,
+        size_t maxRows,
         Buffer& outBuffer);
 
     // Trigger & dismiss predicates
@@ -79,7 +121,7 @@ namespace rogue
     bool applyCompletionToBuffer(
         Buffer& buffer,
         size_t& cursorByteOffset,
-        const CompletionPopupState& state);
+        CompletionPopupState& state);
 }
 
 #endif // COMPLETION_POPUP_H

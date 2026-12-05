@@ -146,10 +146,10 @@ namespace rogue
     {
         if (removeSecondaryCursorAt(offset))
         {
-            return false; // Removed existing secondary cursor
+            return false;
         }
         addSecondaryCursor(offset, preferredColumn);
-        return true; // Added new secondary cursor
+        return true;
     }
 
     void Window::clearSecondaryCursors() noexcept
@@ -232,7 +232,6 @@ namespace rogue
         normalizeCursors(false);
         if (!m_secondaryCursors.empty())
         {
-            // Promote the earliest secondary cursor to primary; discard the roaming cursor unless it was also pinned
             SecondaryCursor first{ std::move(m_secondaryCursors.front()) };
             m_secondaryCursors.erase(m_secondaryCursors.begin());
 
@@ -420,12 +419,10 @@ namespace rogue
     {
         if (m_width == 0U) return;
 
-        // Auto-vectorized SIMD clears for the first m_width cells (Row 0)
         std::fill(m_back.m_codepoints.begin(), m_back.m_codepoints.begin() + m_width, U' ');
         std::fill(m_back.m_foreground.begin(), m_back.m_foreground.begin() + m_width, headerForeground);
         std::fill(m_back.m_background.begin(), m_back.m_background.begin() + m_width, headerBackground);
 
-        // Vectorized bitmask clears for text styles (aligns to 64-bit boundaries)
         const size_t endWordIndex{ (static_cast<size_t>(m_width) + 63ULL) / 64ULL };
 
         for (size_t wordIndex{ 0ULL }; wordIndex < endWordIndex; ++wordIndex)
@@ -455,7 +452,7 @@ namespace rogue
         {
             relativePath.erase(0ULL, 2ULL);
         }
-        
+
         if (!fullPath.is_relative() || m_document->m_filePath.starts_with(".."))
         {
             std::error_code errorCode{};
@@ -525,7 +522,6 @@ namespace rogue
             }
         }
 
-        // Count UTF-8 codepoints along the current line for accurate 1-based column metrics
         size_t scanOffset{ lineStartOffset };
         size_t codepointCol{ 1ULL };
         while (scanOffset < totalBytes && data[scanOffset] != '\n')
@@ -544,6 +540,19 @@ namespace rogue
             outCurrentColumn = codepointCol;
         }
         outTotalColumns = codepointCol;
+    }
+
+    uint32_t Window::getCursorLineNumber() const noexcept
+    {
+        if (!m_document) return 1U;
+        const auto& data = m_document->m_data;
+        const size_t clamped{ std::min(m_cursorIndex, data.logicalSize()) };
+        uint32_t line{ 1U };
+        for (size_t i{ 0ULL }; i < clamped; ++i)
+        {
+            if (data[i] == '\n') ++line;
+        }
+        return line;
     }
 
     uint32_t Window::blitHeaderText(const std::string_view text, const uint32_t startColumn, const uint32_t foregroundColor, const uint32_t backgroundColor)
@@ -645,11 +654,34 @@ namespace rogue
             + std::to_string(currentLine) + ":" + std::to_string(totalLines)
             + " | Col " + std::to_string(currentColumn) + ":" + std::to_string(totalColumns) };
 
-        char rightBuffer[64]{};
-        std::snprintf(rightBuffer, sizeof(rightBuffer), "Duplicate %.1f%% | Complexity %.1f", m_duplicatePercent, m_cyclomaticComplexity);
+        char rightBuffer[128]{};
+        if (m_inFunction)
+        {
+            if (m_functionCallDepthInfinite)
+            {
+                std::snprintf(
+                    rightBuffer, sizeof(rightBuffer),
+                    "Dup %.1f%% | Cyc %u | Depth inf",
+                    m_duplicatePercent, m_functionComplexity);
+            }
+            else
+            {
+                std::snprintf(
+                    rightBuffer, sizeof(rightBuffer),
+                    "Dup %.1f%% | Cyc %u | Depth %u",
+                    m_duplicatePercent, m_functionComplexity, m_functionCallDepth);
+            }
+        }
+        else
+        {
+            std::snprintf(
+                rightBuffer, sizeof(rightBuffer),
+                "Dup %.1f%% | Cyc %u",
+                m_duplicatePercent, m_cyclomaticComplexity);
+        }
         const std::string rightString{ rightBuffer };
-        const std::string middleString{ m_searchMatchInfo };
 
+        const std::string middleString{ m_searchMatchInfo };
         const uint32_t endLeftColumn{ blitHeaderText(leftString, 0U, isActive ? ACCENT_GREEN : headerForeground, headerBackground) };
 
         uint32_t startRightColumn{ m_width };
@@ -663,13 +695,11 @@ namespace rogue
         {
             uint32_t startMiddleColumn{ static_cast<uint32_t>((m_width - middleString.size()) / 2U) };
 
-            // Shift right if colliding with the left string
             if (startMiddleColumn < endLeftColumn + 1U)
             {
                 startMiddleColumn = endLeftColumn + 1U;
             }
 
-            // Only render if it clears the right string
             if (startMiddleColumn + middleString.size() <= startRightColumn)
             {
                 blitHeaderText(middleString, startMiddleColumn, ACCENT_BLUE, headerBackground);
@@ -685,12 +715,10 @@ namespace rogue
         const size_t startIndex{ static_cast<size_t>(firstRow) * static_cast<size_t>(m_width) };
         const size_t endIndex{ static_cast<size_t>(m_width) * static_cast<size_t>(m_height) };
 
-        // Auto-vectorized SIMD clears
         std::fill(m_back.m_codepoints.begin() + startIndex, m_back.m_codepoints.begin() + endIndex, U' ');
         std::fill(m_back.m_foreground.begin() + startIndex, m_back.m_foreground.begin() + endIndex, FOREGROUND);
         std::fill(m_back.m_background.begin() + startIndex, m_back.m_background.begin() + endIndex, BACKGROUND);
 
-        // Vectorized bitmask clears for text styles (aligns to 64-bit boundaries)
         const size_t startWordIndex{ startIndex / 64ULL };
         const size_t endWordIndex{ (endIndex + 63ULL) / 64ULL };
 
@@ -872,7 +900,6 @@ namespace rogue
             byteOffset = step;
         }
 
-        // If the glyph at the cursor itself wraps onto the next visual row, advance to (visualRow + 1, 0)
         if (usableWidth > 0U && byteOffset < totalBytes)
         {
             const char32_t cursorCp{ data.codepointAt(byteOffset, nullptr) };

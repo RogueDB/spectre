@@ -36,6 +36,34 @@ namespace rogue
             *bytesRead = 0U;
             return nullptr;
         }
+        
+        [[nodiscard]] bool isParenScopeNodeKind(const std::string_view kind) noexcept
+        {
+            return kind == "parenthesized_expression" ||
+                   kind == "condition_clause" ||
+                   kind == "argument_list" ||
+                   kind == "parameter_list" ||
+                   kind == "formal_parameters" ||
+                   kind == "arguments" ||
+                   kind == "tuple" ||
+                   kind == "tuple_expression" ||
+                   kind == "if_statement" ||
+                   kind == "for_statement" ||
+                   kind == "for_range_loop" ||
+                   kind == "for_in_statement" ||
+                   kind == "for_of_statement" ||
+                   kind == "while_statement" ||
+                   kind == "do_statement" ||
+                   kind == "switch_statement";
+        }
+
+        [[nodiscard]] bool isBraceBlockKind(const std::string_view kind) noexcept
+        {
+            return kind == "compound_statement" ||
+                   kind == "block" ||
+                   kind == "declaration_list" ||
+                   kind == "field_declaration_list";
+        }
     
         [[nodiscard]] std::string_view resolveLanguageName(const TSLanguage* language) noexcept
         {
@@ -355,5 +383,84 @@ namespace rogue
                 buffer.m_foreground.push_back(currentFg);
             }
         }
+    }
+    
+    AstInnerRange TreeSitterAdapter::findInnerRange(Buffer& buffer, const size_t byteOffset)
+    {
+        const size_t totalBytes{ buffer.m_data.logicalSize() };
+        if (totalBytes == 0ULL) return {};
+
+        if (!m_tree || buffer.m_isDirty)
+        {
+            parse(buffer);
+        }
+        if (!m_tree) return {};
+
+        const size_t pos{ std::min(byteOffset, totalBytes) };
+        const TSNode root{ ts_tree_root_node(m_tree.get()) };
+        if (ts_node_is_null(root)) return {};
+
+        TSNode cur{ ts_node_descendant_for_byte_range(root, static_cast<uint32_t>(pos), static_cast<uint32_t>(pos)) };
+        while (!ts_node_is_null(cur))
+        {
+            const std::string_view kind{ ts_node_type(cur) };
+            const size_t startByte{ static_cast<size_t>(ts_node_start_byte(cur)) };
+            const size_t endByte{ static_cast<size_t>(ts_node_end_byte(cur)) };
+
+            if (isParenScopeNodeKind(kind) && startByte < endByte && endByte <= totalBytes)
+            {
+                const uint32_t childCount{ ts_node_child_count(cur) };
+                size_t openParenEnd{ SIZE_MAX };
+                size_t closeParenStart{ SIZE_MAX };
+
+                for (uint32_t i{ 0U }; i < childCount; ++i)
+                {
+                    const TSNode child{ ts_node_child(cur, i) };
+                    const std::string_view childKind{ ts_node_type(child) };
+                    if (childKind == "(")
+                    {
+                        openParenEnd = static_cast<size_t>(ts_node_end_byte(child));
+                    }
+                    else if (childKind == ")" && openParenEnd != SIZE_MAX)
+                    {
+                        closeParenStart = static_cast<size_t>(ts_node_start_byte(child));
+                        break;
+                    }
+                }
+
+                if (openParenEnd != SIZE_MAX && closeParenStart != SIZE_MAX &&
+                    openParenEnd <= closeParenStart &&
+                    pos >= openParenEnd && pos <= closeParenStart)
+                {
+                    return AstInnerRange{ openParenEnd, closeParenStart, false, true };
+                }
+
+                if (endByte > startByte + 1ULL &&
+                    buffer.m_data[startByte] == '(' &&
+                    buffer.m_data[endByte - 1ULL] == ')')
+                {
+                    const size_t innerBegin{ startByte + 1ULL };
+                    const size_t innerEnd{ endByte - 1ULL };
+                    if (pos >= innerBegin && pos <= innerEnd)
+                    {
+                        return AstInnerRange{ innerBegin, innerEnd, false, true };
+                    }
+                }
+            }
+
+            if (isBraceBlockKind(kind) && endByte > startByte + 1ULL)
+            {
+                const size_t innerBegin{ startByte + 1ULL };
+                const size_t innerEnd{ endByte - 1ULL };
+                if (pos >= innerBegin && pos <= innerEnd)
+                {
+                    return AstInnerRange{ innerBegin, innerEnd, false, true };
+                }
+            }
+
+            cur = ts_node_parent(cur);
+        }
+
+        return {};
     }
 }

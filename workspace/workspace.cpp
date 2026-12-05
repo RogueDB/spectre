@@ -203,8 +203,6 @@ namespace rogue
             namespace fs = std::filesystem;
             const fs::path p{ rawPath };
 
-            // Preserve absolute paths intact (normalizing redundant '.' / '..' / separators only)
-            // so std::ofstream(buf.m_filePath) and historyKeyFor(buf) remain valid regardless of process CWD!
             if (p.is_absolute())
             {
                 std::string absStr{ p.lexically_normal().generic_string() };
@@ -217,7 +215,6 @@ namespace rogue
                 return absStr;
             }
 
-            // Relative path: collapse "./temp.txt" and ".\temp.txt" -> "temp.txt"
             std::string normStr{ p.lexically_normal().generic_string() };
             while (normStr.starts_with("./"))
             {
@@ -257,6 +254,100 @@ namespace rogue
             return false;
         }
     } // namespace
+
+    const TSLanguage* Workspace::resolveTreeSitterLanguage(const Language lang) noexcept
+    {
+        if (lang == Language::None || lang == Language::Markdown) return nullptr;
+        for (const AdapterSpec& spec : kAdapterSpecs)
+        {
+            if (spec.m_lang == lang) return spec.m_langFn();
+        }
+        return nullptr;
+    }
+
+    const TSLanguage* Workspace::resolveTreeSitterLanguageForPath(const std::string_view filePath) noexcept
+    {
+        const std::string ext{ std::filesystem::path{ filePath }.extension().string() };
+        if (ext == ".c") return resolveTreeSitterLanguage(Language::C);
+        if (ext == ".h" || ext == ".hpp" || ext == ".hh" || ext == ".cpp" || ext == ".cc" || ext == ".cxx")
+        {
+            return resolveTreeSitterLanguage(Language::Cpp);
+        }
+        if (ext == ".go") return resolveTreeSitterLanguage(Language::Go);
+        if (ext == ".js" || ext == ".jsx" || ext == ".mjs") return resolveTreeSitterLanguage(Language::JavaScript);
+        if (ext == ".rs") return resolveTreeSitterLanguage(Language::Rust);
+        if (ext == ".java") return resolveTreeSitterLanguage(Language::Java);
+        if (ext == ".cs") return resolveTreeSitterLanguage(Language::CSharp);
+        if (ext == ".py") return resolveTreeSitterLanguage(Language::Python);
+        if (ext == ".proto") return resolveTreeSitterLanguage(Language::Proto);
+        if (ext == ".ts" || ext == ".tsx") return resolveTreeSitterLanguage(Language::TypeScript);
+        return nullptr;
+    }
+
+    void Workspace::syncWindowMetrics(Window& window)
+    {
+        const Buffer& doc{ window.getDocument() };
+
+        if (!m_repoAnalysis || !m_repoAnalysis->m_valid || isVirtualBufferPath(doc.m_filePath))
+        {
+            window.m_duplicatePercent = 0.0f;
+            window.m_cyclomaticComplexity = 0U;
+            window.m_inFunction = false;
+            window.m_currentFunctionName.clear();
+            window.m_functionComplexity = 0U;
+            window.m_functionCallDepth = 0U;
+            window.m_functionCallDepthInfinite = false;
+            window.m_metricsBuffer = &doc;
+            window.m_metricsCursorOffset = window.m_cursorIndex;
+            window.m_metricsGeneration = m_repoAnalysis ? m_repoAnalysis->m_generation : 0ULL;
+            return;
+        }
+
+        if (window.m_metricsGeneration == m_repoAnalysis->m_generation &&
+            window.m_metricsBuffer == &doc &&
+            window.m_metricsCursorOffset == window.m_cursorIndex)
+        {
+            return;
+        }
+
+        window.m_metricsGeneration = m_repoAnalysis->m_generation;
+        window.m_metricsBuffer = &doc;
+        window.m_metricsCursorOffset = window.m_cursorIndex;
+
+        const FileAnalysisResult* fileMetrics{ m_repoAnalysis->findFile(doc.m_filePath) };
+        if (!fileMetrics)
+        {
+            window.m_duplicatePercent = 0.0f;
+            window.m_cyclomaticComplexity = 0U;
+            window.m_inFunction = false;
+            window.m_currentFunctionName.clear();
+            window.m_functionComplexity = 0U;
+            window.m_functionCallDepth = 0U;
+            window.m_functionCallDepthInfinite = false;
+            return;
+        }
+
+        window.m_duplicatePercent = static_cast<float>(fileMetrics->duplicationRatio() * 100.0);
+        window.m_cyclomaticComplexity = fileMetrics->m_totalComplexity;
+
+        const uint32_t cursorLine{ window.getCursorLineNumber() };
+        if (const FunctionMetrics* fn{ m_repoAnalysis->findEnclosingFunction(doc.m_filePath, cursorLine) })
+        {
+            window.m_inFunction = true;
+            window.m_currentFunctionName = fn->m_name;
+            window.m_functionComplexity = fn->m_cyclomaticComplexity;
+            window.m_functionCallDepth = fn->m_maxCallDepth;
+            window.m_functionCallDepthInfinite = fn->hasInfiniteCallDepth();
+        }
+        else
+        {
+            window.m_inFunction = false;
+            window.m_currentFunctionName.clear();
+            window.m_functionComplexity = 0U;
+            window.m_functionCallDepth = 0U;
+            window.m_functionCallDepthInfinite = false;
+        }
+    }
 
     LayoutNode* Workspace::getFirstLeaf(LayoutNode* node) noexcept
     {
@@ -372,6 +463,7 @@ namespace rogue
     Workspace::~Workspace()
     {
         dismissCompletionPopup();
+        clearParameterHints();
         m_backgroundIndexer.stop();
         if (!m_backgroundIndexer.cachePath().empty() &&
             (m_backgroundIndexer.isCacheDirty() || m_symbolIndex.hasPendingCompaction()))
@@ -551,7 +643,7 @@ namespace rogue
         if (!out.good()) return false;
 
         buffer.m_modified = false;
-        refreshBufferSymbols(buffer);
+        if (m_repoAnalysis) m_repoAnalysis->m_dirty = true;
         return true;
     }
 
@@ -646,7 +738,7 @@ namespace rogue
 
     void Workspace::anchorBufferHistory(const Buffer& buffer, const bool captureDiskAnchor)
     {
-        captureDiskAnchor;
+        (void)captureDiskAnchor;
         m_history.reanchorFile(historyKeyFor(buffer), buffer.m_data.toString());
     }
 
@@ -754,9 +846,12 @@ namespace rogue
         if (!m_history.subtreeFor(fileKey)) m_history.registerFile(fileKey, beforeText);
 
         const TextDiff diff{ computeTextDiff(beforeText, afterText) };
-        return m_history.recordChange(
+        const auto recordedId{ m_history.recordChange(
             fileKey, beforeText, static_cast<uint32_t>(diff.m_prefix),
-            static_cast<uint32_t>(diff.m_erasedCount), std::string{ diff.m_replacement }, commands);
+            static_cast<uint32_t>(diff.m_erasedCount), std::string{ diff.m_replacement }, commands) };
+
+        if (recordedId.has_value()) autoSaveIfOpen(buffer);
+        return recordedId;
     }
 
     bool Workspace::applyHistoryStep(const bool isRedo, const std::optional<size_t> childBranchIdx)
@@ -887,7 +982,7 @@ namespace rogue
 
     void Workspace::reconcileCursors()
     {
-    	for (Buffer* buf : m_openBuffers)
+        for (Buffer* buf : m_openBuffers)
         {
             if (!buf || buf->m_pendingSiblingDeltas.empty()) continue;
 
@@ -912,7 +1007,7 @@ namespace rogue
             }
             buf->m_pendingSiblingDeltas.clear();
         }
-        
+
         const bool userInMcMode{ m_user && m_user->m_mode == Mode::MultiCursor };
         const bool userInVisualMode{ m_user && m_user->m_mode == Mode::Visual };
         for (Window* window : *this)
@@ -942,10 +1037,27 @@ namespace rogue
             if (!window || window->m_depth != 0U) continue;
             window->m_isRecordingMacro = isRec;
             window->m_recordingSlot = recSlot;
+            syncWindowMetrics(*window);
             window->snapScrollOffset(window->m_cursorIndex);
             window->render(window->m_scrollOffset, window->m_cursorIndex, window == m_activeWindow);
         }
-        if (m_completionPopup.m_active) syncCompletionOverlay();
+
+        if (m_activeWindow)
+        {
+            m_completionPopup.m_parameterHints.syncWithBufferAndCursor(
+                m_activeWindow->getDocument(),
+                m_activeWindow->m_cursorIndex);
+        }
+
+        // Precedence: auto-complete popup -> nested function -> root function
+        if (m_completionPopup.m_active)
+        {
+            syncCompletionOverlay();
+        }
+        else
+        {
+            syncParameterHintOverlay();
+        }
     }
 
     void Workspace::collectRenderRegions(std::vector<RenderRegion>& outRegions) const
@@ -1116,60 +1228,61 @@ namespace rogue
 
         constexpr std::string_view kHelpText{
 R"(================================================================================
-                                 SPECTRE COMMANDS
+                                SPECTRE COMMANDS
 ================================================================================
 
-  [Modes]
-    i|a, I|A              Insert mode (before|after, start of line|new line)
+  [MODES]
+    i|a, I|A              Insert (before|after, line start|new line below)
     v|V, o                Visual char|line (toggle), swap anchor
-    b                     Multi-cursor selection mode
-    Esc                   Return to Normal mode / Close menu
+    b                     Multi-cursor mode
+    Esc                   Normal mode / close menu / clear extra cursors
 
-  [Global]
+  [GLOBAL]
     Space + ; + q         Quit
     Space + ; + n         New file
-    Space + ; + r|R       Request|release control of workspace
+    Space + ; + a         Static code analysis
+    Space + ; + r|R       Request|release workspace lease
 
   [SEARCH & REPLACE]
     Space + s + f|b       Find file|buffer
-    Space + s + c|a       Search files|buffers
+    Space + s + a|c       Search in files|buffers
     Space + s + s, /      Search active buffer
-    Space + r + c|a|s     Replace in files|buffers|active buffer
+    Space + r + a|c|s     Replace in files|buffers|active buffer
 
   [MENUS]
-    Space + t / .         Selection of tag|macro
-    Space + u             Undo and redo history
-    Space + h|H           Show declaration or implementation|error or warning
+    Space + t|.           Select tag|macro
+    Space + u             History graph (Enter: rewind, /: filter, v: diff)
+    Space + h|H           Symbol lookup|diagnostics
+    Menu keys             j|k: move, /|i: filter, Enter: accept/expand
 
-  [WINDOW & FOCUS]
+  [WINDOW & WORKSPACE]
     Space + w + v|h       Split window vertically|horizontally
     Space + w + c|b       Close active window|buffer
-    Space + w + n|N       Create|delete a workspace
-    Space + w + r         Name the current workspace
+    Space + w + n|N       Create|delete workspace
+    Space + w + r         Rename current workspace
     Ctrl + h|j|k|l        Focus window left|down|up|right
 
   [NAVIGATION]
     h|j|k|l               Move left|down|up|right
-    w|W, e|E              Word start and end (forward|backward)
-    0|$                   Start|end of current line
-    %                     Start or end of code block
+    w|W, e|E              Word start|end (next|previous)
+    0|$                   Start|end of line
+    %                     Matching block boundary
     Space + g|G           Top|bottom of file
-    f|F + <char>          Find character on line (forward|backward)
-    t, T, [slot] + t      Toggle tag, untag line, jump to tag slot
+    f|F + <char>          Find char on line (forward|backward)
+    t, T, [#] + t         Toggle tag, untag line, jump to tag slot
 
-  [MODIFICATIONS]
-    Shift + h|j|k|l       Add cursor left|down|up|right
-    g                     Add or remove cursor
-    x|X, d + <motion>     Delete char at|behind cursor, delete motion
-    c|C + <motion>        Replace character motion (forward|backward)
-    ., # + .              Repeat the last action, recorded macro
-    [#] + Shift + .       Start and end macro recording
-    u|U                   Undo/redo last command
+  [EDITING & MACROS]
+    H|J|K|L, g            Add cursor (L|D|U|R), toggle/cycle cursor
+    x|X, dd, d + <mot>    Delete char (at|behind), line, motion
+    yy, y + <mot>, p|P    Yank line, motion, paste after|before
+    c|C + <mot>           Change motion (forward|backward)
+    u|U                   Undo|redo
+    ., [#] + Shift + .    Repeat last action, toggle macro recording
 
   [AGENTS]
-    m + a/c/g/t           Ask/code completion/spawn/terminate an agent
+    m + a|c|g|t           Ask|complete|spawn|terminate agent
     m + y|n               Confirm|deny request
-    m + r                 Review panel of all agents workspaces
+    m + r                 Agent review panel
 
 ================================================================================
 )" };
@@ -1183,6 +1296,16 @@ R"(=============================================================================
         m_defaultBuffer.m_savedPreferredColumn = savedPrefCol;
         m_defaultBuffer.applyTagBackgrounds();
         anchorBufferHistory(m_defaultBuffer, false);
+    }
+
+    void Workspace::clearParameterHints() noexcept
+    {
+        m_completionPopup.m_parameterHints.clear();
+        if (!m_overlays.empty())
+        {
+            std::erase_if(m_overlays, [this](const Window& o) { return &o.getDocument() == &m_parameterHintBuffer; });
+        }
+        m_parameterHintBuffer.clear();
     }
 
     bool Workspace::triggerCompletionPopup(const bool allowEmptyPrefix)
@@ -1220,6 +1343,7 @@ R"(=============================================================================
             std::erase_if(m_overlays, [this](const Window& o) { return &o.getDocument() == &m_completionOverlayBuffer; });
             m_completionOverlayBuffer.clear();
         }
+        syncParameterHintOverlay();
     }
 
     bool Workspace::moveCompletionPopupSelection(const int32_t delta)
@@ -1237,6 +1361,7 @@ R"(=============================================================================
         const bool applied{ applyCompletionToBuffer(win.getDocument(), win.m_cursorIndex, m_completionPopup) };
         dismissCompletionPopup();
         if (applied) win.snapScrollOffset(win.m_cursorIndex);
+        syncParameterHintOverlay();
         return applied;
     }
 
@@ -1251,6 +1376,11 @@ R"(=============================================================================
         };
 
         if (!m_completionPopup.m_active || m_completionPopup.m_result.m_items.empty()) { removeOverlay(); return; }
+
+        if (!m_overlays.empty())
+        {
+            std::erase_if(m_overlays, [this](const Window& o) { return &o.getDocument() == &m_parameterHintBuffer; });
+        }
 
         const Window& win{ getActiveWindow() };
         uint32_t cursorVisualRow{ 0U };
@@ -1313,5 +1443,74 @@ R"(=============================================================================
         overlay->setBounds(rect.m_x, rect.m_y, rect.m_width, rect.m_height, 1U);
         overlay->render(0U, static_cast<size_t>(-1), false);
         m_completionOverlayDirty = false;
+    }
+
+    void Workspace::syncParameterHintOverlay()
+    {
+        auto removeHintOverlay = [&]() {
+            if (!m_overlays.empty())
+            {
+                std::erase_if(m_overlays, [this](const Window& o) { return &o.getDocument() == &m_parameterHintBuffer; });
+            }
+            m_parameterHintBuffer.clear();
+        };
+
+        if (m_completionPopup.m_active || !m_activeWindow || m_layoutWidth == 0U || m_layoutHeight == 0U)
+        {
+            removeHintOverlay();
+            return;
+        }
+
+        const Window& win{ getActiveWindow() };
+        m_completionPopup.m_parameterHints.syncWithBufferAndCursor(win.getDocument(), win.m_cursorIndex);
+        const ParameterHintFrame* frame{ m_completionPopup.m_parameterHints.activeFrame() };
+        if (!frame)
+        {
+            removeHintOverlay();
+            return;
+        }
+
+        uint32_t cursorVisualRow{ 0U };
+        uint32_t cursorVisualCol{ 0U };
+        win.getCursorVisualPosition(win.m_cursorIndex, cursorVisualRow, cursorVisualCol);
+
+        const uint32_t visibleLine{
+            (cursorVisualRow >= win.m_scrollOffset)
+                ? (cursorVisualRow - win.m_scrollOffset)
+                : 0U
+        };
+        const uint32_t headerOffset{ win.m_showHeader ? 1U : 0U };
+        const uint32_t cursorScreenX{ win.m_x + win.m_gutterWidth + cursorVisualCol };
+        const uint32_t cursorScreenY{ win.m_y + headerOffset + visibleLine };
+
+        const PopupRect rect{ computeParameterHintPopupRect(
+            *frame,
+            cursorScreenX + 1U,
+            cursorScreenY,
+            m_layoutX, m_layoutY, m_layoutWidth, m_layoutHeight) };
+        if (rect.m_width == 0U || rect.m_height == 0U)
+        {
+            removeHintOverlay();
+            return;
+        }
+
+        renderParameterHintPopupBuffer(*frame, rect.m_width, rect.m_height, m_parameterHintBuffer);
+
+        Window* overlay{ nullptr };
+        for (Window& o : m_overlays)
+        {
+            if (&o.getDocument() == &m_parameterHintBuffer) { overlay = &o; break; }
+        }
+
+        if (!overlay)
+        {
+            overlay = &m_overlays.emplace_back(m_parameterHintBuffer);
+            overlay->m_gutterWidth = 0U;
+            overlay->m_depth = 1U;
+            overlay->m_showHeader = false;
+        }
+        overlay->m_showHeader = false;
+        overlay->setBounds(rect.m_x, rect.m_y, rect.m_width, rect.m_height, 1U);
+        overlay->render(0U, static_cast<size_t>(-1), false);
     }
 }

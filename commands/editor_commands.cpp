@@ -714,6 +714,210 @@ namespace rogue
                    action == Action::WordEndNext ||
                    action == Action::WordStartPrevious; // 'W'
         }
+        
+        struct InnerContextRange
+        {
+            size_t m_begin{ 0ULL };
+            size_t m_end{ 0ULL };
+            bool m_linewise{ false };
+        };
+
+        [[nodiscard]] bool isInnerWordChar(const char ch) noexcept
+        {
+            const unsigned char u{ static_cast<unsigned char>(ch) };
+            return (u >= 'a' && u <= 'z') ||
+                   (u >= 'A' && u <= 'Z') ||
+                   (u >= '0' && u <= '9') ||
+                   u == '_' || u >= 0x80U;
+        }
+
+        [[nodiscard]] InnerContextRange resolveInnerContextRange(
+            const Buffer& buf,
+            const size_t cursorOffset,
+            Workspace& ws) noexcept
+        {
+            const size_t totalBytes{ buf.m_data.logicalSize() };
+            if (totalBytes == 0ULL) return {};
+
+            const size_t pos{ std::min(cursorOffset, totalBytes) };
+
+            // Locate current line bounds [lineStart, lineEnd)
+            size_t lineStart{ pos };
+            while (lineStart > 0ULL && buf.m_data[lineStart - 1ULL] != '\n') --lineStart;
+
+            size_t lineEnd{ pos };
+            while (lineEnd < totalBytes && buf.m_data[lineEnd] != '\n') ++lineEnd;
+            const size_t lineEndWithNewline{ (lineEnd < totalBytes) ? (lineEnd + 1ULL) : lineEnd };
+
+            bool isWhitespaceOnlyLine{ true };
+            for (size_t i{ lineStart }; i < lineEnd; ++i)
+            {
+                const char ch{ buf.m_data[i] };
+                if (ch != ' ' && ch != '\t' && ch != '\r')
+                {
+                    isWhitespaceOnlyLine = false;
+                    break;
+                }
+            }
+
+            // 1. AST-aware check: when inside '(' ... ')' (if / for / while / calls / groups)
+            //    on a non-blank line, select inside the parentheses rather than the whole line.
+            if (!isWhitespaceOnlyLine && buf.m_language != Language::None)
+            {
+                if (TreeSitterAdapter* adapter{ ws.getOrInitializeAdapter(buf.m_language) })
+                {
+                    const AstInnerRange astRange{ adapter->findInnerRange(const_cast<Buffer&>(buf), pos) };
+                    if (astRange.m_found && !astRange.m_linewise)
+                    {
+                        const bool insideParens{
+                            astRange.m_begin > 0ULL &&
+                            astRange.m_begin <= totalBytes &&
+                            buf.m_data[astRange.m_begin - 1ULL] == '(' &&
+                            astRange.m_end < totalBytes &&
+                            buf.m_data[astRange.m_end] == ')'
+                        };
+                        if (insideParens && pos >= astRange.m_begin && pos <= astRange.m_end)
+                        {
+                            return InnerContextRange{ astRange.m_begin, astRange.m_end, false };
+                        }
+                    }
+                }
+            }
+
+            // 2. Empty or whitespace-only line -> enclosing code block, else entire file
+            if (isWhitespaceOnlyLine)
+            {
+                size_t openBrace{ SIZE_MAX };
+                size_t depth{ 0ULL };
+                for (size_t i{ lineStart }; i > 0ULL; --i)
+                {
+                    const char ch{ buf.m_data[i - 1ULL] };
+                    if (ch == '}')
+                    {
+                        ++depth;
+                    }
+                    else if (ch == '{')
+                    {
+                        if (depth == 0ULL)
+                        {
+                            openBrace = i - 1ULL;
+                            break;
+                        }
+                        --depth;
+                    }
+                }
+
+                if (openBrace != SIZE_MAX)
+                {
+                    size_t closeBrace{ SIZE_MAX };
+                    depth = 0ULL;
+                    for (size_t i{ openBrace + 1ULL }; i < totalBytes; ++i)
+                    {
+                        const char ch{ buf.m_data[i] };
+                        if (ch == '{')
+                        {
+                            ++depth;
+                        }
+                        else if (ch == '}')
+                        {
+                            if (depth == 0ULL)
+                            {
+                                closeBrace = i;
+                                break;
+                            }
+                            --depth;
+                        }
+                    }
+
+                    if (closeBrace != SIZE_MAX)
+                    {
+                        size_t blockStart{ openBrace };
+                        size_t openLineStart{ openBrace };
+                        while (openLineStart > 0ULL && buf.m_data[openLineStart - 1ULL] != '\n') --openLineStart;
+                        bool onlySpaceBeforeOpen{ true };
+                        for (size_t i{ openLineStart }; i < openBrace; ++i)
+                        {
+                            if (buf.m_data[i] != ' ' && buf.m_data[i] != '\t') { onlySpaceBeforeOpen = false; break; }
+                        }
+                        if (onlySpaceBeforeOpen) blockStart = openLineStart;
+
+                        size_t blockEnd{ closeBrace + 1ULL };
+                        size_t closeLineEnd{ blockEnd };
+                        while (closeLineEnd < totalBytes && buf.m_data[closeLineEnd] != '\n') ++closeLineEnd;
+                        bool onlySpaceAfterClose{ true };
+                        for (size_t i{ blockEnd }; i < closeLineEnd; ++i)
+                        {
+                            if (buf.m_data[i] != ' ' && buf.m_data[i] != '\t' && buf.m_data[i] != '\r')
+                            {
+                                onlySpaceAfterClose = false;
+                                break;
+                            }
+                        }
+                        if (onlySpaceAfterClose && closeLineEnd < totalBytes) blockEnd = closeLineEnd + 1ULL;
+
+                        return InnerContextRange{ blockStart, blockEnd, onlySpaceBeforeOpen && onlySpaceAfterClose };
+                    }
+                }
+
+                return InnerContextRange{ 0ULL, totalBytes, true };
+            }
+
+            // 3. On a space (or end-of-line newline) in a non-empty line -> entire line
+            if (pos >= lineEnd || buf.m_data[pos] == ' ' || buf.m_data[pos] == '\t')
+            {
+                return InnerContextRange{ lineStart, lineEndWithNewline, true };
+            }
+
+            // 4. In a word -> entire word
+            if (isInnerWordChar(buf.m_data[pos]))
+            {
+                size_t wStart{ pos };
+                while (wStart > lineStart && isInnerWordChar(buf.m_data[wStart - 1ULL])) --wStart;
+
+                size_t wEnd{ pos + 1ULL };
+                while (wEnd < lineEnd && isInnerWordChar(buf.m_data[wEnd])) ++wEnd;
+
+                return InnerContextRange{ wStart, wEnd, false };
+            }
+
+            // Punctuation on a non-empty line -> contiguous punctuation token
+            size_t pStart{ pos };
+            while (pStart > lineStart)
+            {
+                const char prev{ buf.m_data[pStart - 1ULL] };
+                if (prev == ' ' || prev == '\t' || isInnerWordChar(prev)) break;
+                --pStart;
+            }
+            size_t pEnd{ pos + 1ULL };
+            while (pEnd < lineEnd)
+            {
+                const char next{ buf.m_data[pEnd] };
+                if (next == ' ' || next == '\t' || isInnerWordChar(next)) break;
+                ++pEnd;
+            }
+            return InnerContextRange{ pStart, pEnd, false };
+        }
+        
+        void restoreCodeAnalysisSelection(MenuSession& session, const CodeAnalysisViewState& state)
+	    {
+	        const auto* src{ std::get_if<CodeAnalysisSource>(&session.m_source) };
+	        if (!src) return;
+	
+	        if (!state.m_selectedNodeKey.empty())
+	        {
+	            for (size_t i{ 0ULL }; i < src->m_visibleRows.size(); ++i)
+	            {
+	                if (src->m_visibleRows[i].m_nodeKey == state.m_selectedNodeKey)
+	                {
+	                    session.m_model.m_selectedIndex = i;
+	                    return;
+	                }
+	            }
+	        }
+	
+	        session.m_model.m_selectedIndex = state.m_selectedIndex;
+	        session.m_model.clampSelection();
+	    }
     } // namespace
 
     void executeOperatorSpanCommand(User& user, Buffer& buf, Window& win, const MultiCommand& cmd, Workspace* ws)
@@ -724,21 +928,37 @@ namespace rogue
 
         if (!win.hasMultipleCursors())
         {
-            const size_t startPos{ win.m_cursorIndex };
-            dispatchMotionOnly(buf, win, cmd);
-            const size_t endPos{ win.m_cursorIndex };
-            win.m_cursorIndex = startPos;
+            size_t from{ 0ULL };
+            size_t to{ 0ULL };
+            bool linewise{ false };
 
-            if (startPos != endPos)
+            if (cmd.m_action == Action::SelectInnerContext)
             {
-                const size_t from{ std::min(startPos, endPos) };
-                size_t to{ std::max(startPos, endPos) };
-                if (entersInsert && isInclusiveChangeMotion(cmd.m_action))
+                const InnerContextRange r{ resolveInnerContextRange(buf, win.m_cursorIndex, *ws) };
+                from = r.m_begin;
+                to = r.m_end;
+                linewise = r.m_linewise;
+                if (entersInsert && linewise && to > from && buf.m_data[to - 1ULL] == '\n') --to;
+            }
+            else
+            {
+                const size_t startPos{ win.m_cursorIndex };
+                dispatchMotionOnly(buf, win, cmd);
+                const size_t endPos{ win.m_cursorIndex };
+                win.m_cursorIndex = startPos;
+
+                from = std::min(startPos, endPos);
+                to = std::max(startPos, endPos);
+                if (entersInsert && startPos != endPos && isInclusiveChangeMotion(cmd.m_action))
                 {
                     to = advanceOneUtf8Char(buf, to);
                 }
+            }
+
+            if (from < to)
+            {
                 win.clearPerCursorYanks();
-                user.yankSpan(extractByteRange(buf, from, to), false);
+                user.yankSpan(extractByteRange(buf, from, to), linewise);
 
                 if (cmd.m_operator != Operator::Yank)
                 {
@@ -773,20 +993,36 @@ namespace rogue
 
         for (ActiveCursorState& c : cursors)
         {
-            size_t probeOffset{ c.m_offset };
-            uint32_t probeCol{ c.m_preferredColumn };
-            dispatchMotionOnlyAt(buf, probeOffset, probeCol, cmd);
-
-            c.m_origBegin = std::min(c.m_offset, probeOffset);
-            c.m_origEnd = std::min(std::max(c.m_offset, probeOffset), totalBytes);
-            if (entersInsert && probeOffset != c.m_offset && isInclusiveChangeMotion(cmd.m_action))
+            bool linewise{ false };
+            if (cmd.m_action == Action::SelectInnerContext)
             {
-                c.m_origEnd = advanceOneUtf8Char(buf, c.m_origEnd);
+                const InnerContextRange r{ resolveInnerContextRange(buf, c.m_offset, *ws) };
+                c.m_origBegin = r.m_begin;
+                c.m_origEnd = r.m_end;
+                linewise = r.m_linewise;
+                if (entersInsert && linewise && c.m_origEnd > c.m_origBegin &&
+                    buf.m_data[c.m_origEnd - 1ULL] == '\n')
+                {
+                    --c.m_origEnd;
+                }
+            }
+            else
+            {
+                size_t probeOffset{ c.m_offset };
+                uint32_t probeCol{ c.m_preferredColumn };
+                dispatchMotionOnlyAt(buf, probeOffset, probeCol, cmd);
+
+                c.m_origBegin = std::min(c.m_offset, probeOffset);
+                c.m_origEnd = std::min(std::max(c.m_offset, probeOffset), totalBytes);
+                if (entersInsert && probeOffset != c.m_offset && isInclusiveChangeMotion(cmd.m_action))
+                {
+                    c.m_origEnd = advanceOneUtf8Char(buf, c.m_origEnd);
+                }
             }
             c.m_hasYank = true;
             c.m_yankText = extractByteRange(buf, c.m_origBegin, c.m_origEnd);
-            c.m_yankLinewise = false;
-            if (c.m_isPrimary && !c.m_yankText.empty()) user.yankSpan(c.m_yankText, false);
+            c.m_yankLinewise = linewise;
+            if (c.m_isPrimary && !c.m_yankText.empty()) user.yankSpan(c.m_yankText, linewise);
         }
 
         if (cmd.m_operator == Operator::Yank)
@@ -971,7 +1207,32 @@ namespace rogue
                 openHistoryMenu(compositor);
                 user.m_mode = Mode::Menu;
                 return true;
+                
+            case Action::CodeAnalysis:
+            {
+                if (!compositor.getRepoAnalysis().m_valid || compositor.getRepoAnalysis().m_dirty)
+                {
+                    compositor.refreshRepoAnalysis();
+                }
 
+                CodeAnalysisSource src{
+                    &compositor.getRepoAnalysis(),
+                    rootDir,
+                    compositor.m_analysisMenuState.m_expandedKeys
+                };
+                openStandardMenu(compositor, user, std::move(src), InputMode::Normal, false, scratchPreview);
+
+                MenuSession& session{ compositor.getActiveMenu() };
+                if (!compositor.m_analysisMenuState.m_query.empty())
+                {
+                    session.setQuery(compositor.m_analysisMenuState.m_query);
+                }
+                restoreCodeAnalysisSelection(session, compositor.m_analysisMenuState);
+                session.m_model.m_showPreview = true;
+                refreshPreviewForMenu(compositor, scratchPreview);
+                return true;
+            }
+            
             case Action::Undo:
             case Action::Redo:
                 applyUndoOrRedo(ws, buf, win, user.m_mode, cmd.m_count, cmd.m_action == Action::Redo);
@@ -1353,6 +1614,36 @@ namespace rogue
                 if (user.m_mode == Mode::Visual)
                 {
                     win.swapVisualAnchors();
+                    finalizeCursorAndScroll(buf, win);
+                    recordIfRepeatable(user, cmd);
+                }
+                return true;
+                
+            case Action::SelectInnerContext:
+                if (user.m_mode == Mode::Visual)
+                {
+                    auto applyRange = [&](size_t& anchor, size_t& cursor) -> bool
+                    {
+                        const InnerContextRange r{ resolveInnerContextRange(buf, cursor, ws) };
+                        if (r.m_begin >= r.m_end) return false;
+                        anchor = r.m_begin;
+                        size_t endInclusive{ r.m_end };
+                        if (r.m_linewise && endInclusive > r.m_begin && buf.m_data[endInclusive - 1ULL] == '\n')
+                        {
+                            --endInclusive;
+                        }
+                        cursor = (endInclusive > r.m_begin)
+                            ? buf.m_data.prevCodepointOffset(endInclusive)
+                            : r.m_begin;
+                        return r.m_linewise;
+                    };
+
+                    const bool primaryLinewise{ applyRange(win.m_visualAnchor, win.m_cursorIndex) };
+                    for (SecondaryCursor& sc : win.m_secondaryCursors)
+                    {
+                        static_cast<void>(applyRange(sc.m_visualAnchor, sc.m_offset));
+                    }
+                    win.m_isVisualLineMode = primaryLinewise;
                     finalizeCursorAndScroll(buf, win);
                     recordIfRepeatable(user, cmd);
                 }

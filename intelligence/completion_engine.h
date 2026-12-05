@@ -56,6 +56,7 @@ namespace rogue
     {
         std::string m_label{};
         std::string m_insertText{};
+        std::string m_ghostText{};
         std::string m_detail{};
         std::string m_ownerType{};
         std::string m_filePath{};
@@ -65,6 +66,9 @@ namespace rogue
         uint32_t m_inheritanceDepth{ 0U };
         bool m_fromLiveBuffer{ false };
     };
+    
+    [[nodiscard]] bool isCallableCompletionKind(SymbolKind kind) noexcept;
+    [[nodiscard]] std::string extractFunctionParameterGhostText(std::string_view detail);
 
     struct CompletionResult
     {

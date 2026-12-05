@@ -696,6 +696,14 @@ namespace rogue
         void operator()(TSQuery* q) const noexcept { if (q) ts_query_delete(q); }
         void operator()(TSQueryCursor* c) const noexcept { if (c) ts_query_cursor_delete(c); }
     };
+    
+    struct AstInnerRange
+    {
+        size_t m_begin{ 0ULL };
+        size_t m_end{ 0ULL };
+        bool m_linewise{ false };
+        bool m_found{ false };
+    };
 
     using TSParserPtr = std::unique_ptr<TSParser, TSPtrDeleter>;
     using TSTreePtr = std::unique_ptr<TSTree, TSPtrDeleter>;
@@ -717,6 +725,7 @@ namespace rogue
         [[nodiscard]] size_t findNextSiblingBoundary(size_t byteOffset) const;
         [[nodiscard]] size_t findPrevSiblingBoundary(size_t byteOffset) const;
         [[nodiscard]] size_t findParentNodeStart(size_t byteOffset) const;
+        [[nodiscard]] AstInnerRange findInnerRange(Buffer& buffer, size_t byteOffset);
 
         // Syntax Highlighting Application
         void applyHighlighting(Buffer& buffer);

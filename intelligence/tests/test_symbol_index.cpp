@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "algorithms/metrics.h"
 #include "intelligence/symbol_index.h"
 
 namespace
@@ -137,14 +138,14 @@ TEST(SymbolIndexTest, NormalizeRelativePathBoundariesAndBranches)
     EXPECT_EQ(rogue::normalizeRelativePath("a"), "a");
     EXPECT_EQ(rogue::normalizeRelativePath("/"), "/");
     EXPECT_EQ(rogue::normalizeRelativePath("\\"), "/");
-    EXPECT_EQ(rogue::normalizeRelativePath("."), ".");
+    EXPECT_EQ(rogue::normalizeRelativePath("."), "");
     EXPECT_EQ(rogue::normalizeRelativePath("./"), "");
     EXPECT_EQ(rogue::normalizeRelativePath(".\\"), "");
     EXPECT_EQ(rogue::normalizeRelativePath("././.\\.\\"), "");
     EXPECT_EQ(rogue::normalizeRelativePath("///a\\\\\\b/\\/c.cpp"), "/a/b/c.cpp");
     EXPECT_EQ(rogue::normalizeRelativePath("./menus//menu_common.h"), "menus/menu_common.h");
     EXPECT_EQ(rogue::normalizeRelativePath(".\\.\\document\\buffer.cpp"), "document/buffer.cpp");
-    EXPECT_EQ(rogue::normalizeRelativePath("a/./b.h"), "a/./b.h");
+    EXPECT_EQ(rogue::normalizeRelativePath("a/./b.h"), "a/b.h");
 }
 
 // =============================================================================

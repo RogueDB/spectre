@@ -8,6 +8,7 @@
 
 #include "actor/user.h"
 #include "algorithms/search.h"
+#include "algorithms/metrics.h"
 #include "menus/menu_common.h"
 #include "intelligence/background_indexer.h"
 
@@ -501,7 +502,7 @@ namespace rogue
 
     void FindBufferSource::refresh(MenuModel& model) const
     {
-        model.m_title = "Find Buffer";
+        model.m_title = "Find Buffer (Normal: x to close)";
         model.m_emptyHint = "(no buffers)";
         model.m_showPreview = true;
         model.m_highlightTargetLineBg = false;

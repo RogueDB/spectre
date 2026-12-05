@@ -7,6 +7,8 @@
 #include <fstream>
 #include <utility>
 
+#include "algorithms/metrics.h"
+
 namespace rogue
 {
     namespace
@@ -108,7 +110,7 @@ namespace rogue
             extractCCppFunctionName(funcDecl, src, currentOwner, nameNode, fnName, owner);
             const SymbolKind symKind{ owner.empty() ? defaultNonOwnerKind : SymbolKind::MemberFunction };
             pushSymbol(
-                out, nameNode, parentNode, src,
+                out, nameNode, funcDecl, src,
                 std::move(fnName), symKind, std::move(owner),
                 extractCCppReturnType(parentNode, src), isImpl
             );
@@ -214,7 +216,7 @@ namespace rogue
         bool lastWasSpace{ true };
         for (const char ch : raw)
         {
-            if (ch == '{' || ch == '\n' || ch == '\r') break;
+            if (ch == '{' || ch == ';') break;
             if (isSpaceByte(ch))
             {
                 if (!lastWasSpace)
@@ -231,7 +233,7 @@ namespace rogue
             if (out.size() >= kMaxSignatureLength) break;
         }
 
-        while (!out.empty() && (out.back() == ' ' || out.back() == ';')) out.pop_back();
+        while (!out.empty() && out.back() == ' ') out.pop_back();
         return out;
     }
 

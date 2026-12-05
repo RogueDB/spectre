@@ -17,6 +17,7 @@
 #include "actor/agent.h"
 #include "actor/user.h"
 #include "algorithms/history.h"
+#include "algorithms/metrics.h"
 #include "document/buffer.h"
 #include "document/tree_sitter_wrapper.h"
 #include "intelligence/background_indexer.h"
@@ -90,6 +91,14 @@ namespace rogue
         Workspace& operator=(const Workspace&) = delete;
         Workspace(Workspace&&) = delete;
         Workspace& operator=(Workspace&&) = delete;
+
+        // --- Repo Analysis Attachment (Non-Owning, Owned by Compositor) ---
+        void attachRepoAnalysis(RepoAnalysisState* analysis) noexcept { m_repoAnalysis = analysis; }
+        [[nodiscard]] RepoAnalysisState* getRepoAnalysis() noexcept { return m_repoAnalysis; }
+        [[nodiscard]] const RepoAnalysisState* getRepoAnalysis() const noexcept { return m_repoAnalysis; }
+
+        [[nodiscard]] static const TSLanguage* resolveTreeSitterLanguage(Language lang) noexcept;
+        [[nodiscard]] static const TSLanguage* resolveTreeSitterLanguageForPath(std::string_view filePath) noexcept;
 
         // --- Optional Actor Attachments (Non-Owning) ---
         void attachUser(User* user) noexcept { m_user = user; }
@@ -265,13 +274,16 @@ namespace rogue
         [[nodiscard]] const RepoSymbolIndex& symbolIndex() const noexcept { return m_symbolIndex; }
         [[nodiscard]] BackgroundIndexer& backgroundIndexer() noexcept { return m_backgroundIndexer; }
 
-        // --- Insert-Mode Completion Popup ---
+        // --- Insert-Mode Completion & Parameter Hint Popups ---
         [[nodiscard]] bool isCompletionPopupActive() const noexcept { return m_completionPopup.m_active; }
         [[nodiscard]] const CompletionPopupState& completionPopup() const noexcept { return m_completionPopup; }
+        void clearParameterHints() noexcept;
         bool triggerCompletionPopup(bool allowEmptyPrefix = false);
         void dismissCompletionPopup();
         bool moveCompletionPopupSelection(int32_t delta);
         bool acceptCompletionPopup();
+
+        [[nodiscard]] TreeSitterAdapter* getOrInitializeAdapter(Language lang);
 
     private:
         static constexpr size_t kAdapterCount{ 11ULL };
@@ -298,12 +310,16 @@ namespace rogue
 
         CompletionPopupState m_completionPopup{};
         Buffer m_completionOverlayBuffer{};
+        Buffer m_parameterHintBuffer{};
         bool m_completionOverlayDirty{ false };
 
-        [[nodiscard]] TreeSitterAdapter* getOrInitializeAdapter(Language lang);
+        RepoAnalysisState* m_repoAnalysis{ nullptr };
+        void syncWindowMetrics(Window& window);
+
         [[nodiscard]] std::string prepareEditCapture(const Buffer& buffer, std::string_view beforeText);
         void autoSaveIfOpen(const Buffer& buffer);
         void syncCompletionOverlay();
+        void syncParameterHintOverlay();
 
         void syncUserTags();
         void reanchorTrackedBuffers(bool reloadFromDisk);

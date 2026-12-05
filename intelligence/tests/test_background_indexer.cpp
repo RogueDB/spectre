@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 
+#include "algorithms/metrics.h"
 #include "document/buffer.h"
 #include "intelligence/background_indexer.h"
 #include "intelligence/symbol_index.h"

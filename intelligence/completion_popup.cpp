@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <utility>
 #include <utf8proc.h>
 
@@ -12,6 +13,9 @@ namespace rogue
 {
     namespace
     {
+        constexpr size_t kMaxParamHintWidth{ 120ULL };
+        constexpr size_t kMaxParamHintRows{ 4ULL };
+
         struct KindStyle
         {
             uint32_t m_badgeFg{ MUTED_FOREGROUND };
@@ -88,7 +92,261 @@ namespace rogue
             }
             return matched;
         }
+
+        [[nodiscard]] bool matchesFunctionCallAt(
+            const Buffer& buffer,
+            const size_t openParenOffset,
+            const std::string_view fnName) noexcept
+        {
+            const auto& data = buffer.m_data;
+            const size_t totalBytes{ data.logicalSize() };
+            if (openParenOffset >= totalBytes || data[openParenOffset] != '(')
+            {
+                return false;
+            }
+            if (fnName.empty())
+            {
+                return true;
+            }
+            if (openParenOffset < fnName.size())
+            {
+                return false;
+            }
+            const size_t nameStart{ openParenOffset - fnName.size() };
+            for (size_t i{ 0ULL }; i < fnName.size(); ++i)
+            {
+                if (data[nameStart + i] != fnName[i])
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        [[nodiscard]] size_t findMatchingCloseParen(const Buffer& buffer, const size_t openParenOffset) noexcept
+        {
+            const auto& data = buffer.m_data;
+            const size_t totalBytes{ data.logicalSize() };
+            if (openParenOffset >= totalBytes || data[openParenOffset] != '(')
+            {
+                return static_cast<size_t>(-1);
+            }
+
+            auto hasClosingQuoteOnLine = [&](const size_t quotePos, const char quoteChar) noexcept -> bool
+            {
+                for (size_t j{ quotePos + 1ULL }; j < totalBytes; ++j)
+                {
+                    const char c{ data[j] };
+                    if (c == '\n' || c == '\r') return false;
+                    if (c == '\\')
+                    {
+                        ++j;
+                        continue;
+                    }
+                    if (c == quoteChar) return true;
+                }
+                return false;
+            };
+
+            int32_t depth{ 1 };
+            for (size_t i{ openParenOffset + 1ULL }; i < totalBytes; ++i)
+            {
+                const char ch{ data[i] };
+
+                if (ch == '/' && (i + 1ULL) < totalBytes && data[i + 1ULL] == '/')
+                {
+                    i += 2ULL;
+                    while (i < totalBytes && data[i] != '\n') ++i;
+                    continue;
+                }
+
+                if (ch == '/' && (i + 1ULL) < totalBytes && data[i + 1ULL] == '*')
+                {
+                    i += 2ULL;
+                    while ((i + 1ULL) < totalBytes && !(data[i] == '*' && data[i + 1ULL] == '/')) ++i;
+                    if ((i + 1ULL) < totalBytes) ++i;
+                    continue;
+                }
+
+                if ((ch == '"' || ch == '\'' || ch == '`') && hasClosingQuoteOnLine(i, ch))
+                {
+                    const char quote{ ch };
+                    ++i;
+                    while (i < totalBytes)
+                    {
+                        if (data[i] == '\\')
+                        {
+                            i += 2ULL;
+                            continue;
+                        }
+                        if (data[i] == quote) break;
+                        ++i;
+                    }
+                    continue;
+                }
+
+                if (ch == '(')
+                {
+                    ++depth;
+                }
+                else if (ch == ')')
+                {
+                    --depth;
+                    if (depth == 0)
+                    {
+                        return i;
+                    }
+                }
+            }
+
+            return static_cast<size_t>(-1);
+        }
+
+        [[nodiscard]] std::vector<std::string> wrapParameterHintLines(
+            const ParameterHintFrame& frame,
+            const size_t maxContentCols)
+        {
+            std::string full;
+            full.reserve(frame.m_functionName.size() + frame.m_parameters.size() + 2ULL);
+            full.append(frame.m_functionName);
+            full.push_back('(');
+            full.append(frame.m_parameters);
+            full.push_back(')');
+
+            if (maxContentCols == 0ULL) return {};
+            if (full.size() <= maxContentCols)
+            {
+                return { std::move(full) };
+            }
+
+            std::vector<std::string> lines;
+            lines.reserve(kMaxParamHintRows);
+
+            std::string_view rem{ full };
+            while (!rem.empty() && lines.size() < kMaxParamHintRows)
+            {
+                if (rem.size() <= maxContentCols)
+                {
+                    lines.emplace_back(rem);
+                    break;
+                }
+
+                if (lines.size() + 1ULL == kMaxParamHintRows)
+                {
+                    std::string last{ rem.substr(0ULL, maxContentCols) };
+                    if (maxContentCols >= 3ULL)
+                    {
+                        last.replace(maxContentCols - 3ULL, 3ULL, "...");
+                    }
+                    lines.push_back(std::move(last));
+                    break;
+                }
+
+                const std::string_view window{ rem.substr(0ULL, maxContentCols) };
+                size_t splitLen{ std::string_view::npos };
+                if (const size_t commaPos{ window.rfind(", ") }; commaPos != std::string_view::npos)
+                {
+                    splitLen = commaPos + 1ULL; // Keep ',' at end of current line, drop leading space on next
+                }
+                else if (const size_t spacePos{ window.rfind(' ') }; spacePos != std::string_view::npos && spacePos > 0ULL)
+                {
+                    splitLen = spacePos;
+                }
+
+                if (splitLen == std::string_view::npos || splitLen == 0ULL)
+                {
+                    splitLen = maxContentCols;
+                }
+
+                lines.emplace_back(rem.substr(0ULL, splitLen));
+                rem.remove_prefix(splitLen);
+                while (!rem.empty() && rem.front() == ' ')
+                {
+                    rem.remove_prefix(1ULL);
+                }
+            }
+
+            return lines;
+        }
     } // namespace
+
+    void ParameterHintStack::clear() noexcept
+    {
+        m_frames.clear();
+    }
+
+    void ParameterHintStack::pushOrReplace(ParameterHintFrame frame)
+    {
+        if (!frame.m_buffer || frame.m_parenBegin == static_cast<size_t>(-1))
+        {
+            return;
+        }
+
+        std::erase_if(m_frames, [&](const ParameterHintFrame& existing) {
+            return existing.m_buffer != frame.m_buffer ||
+                   existing.m_parenBegin == frame.m_parenBegin;
+        });
+
+        m_frames.push_back(std::move(frame));
+
+        std::sort(m_frames.begin(), m_frames.end(),
+            [](const ParameterHintFrame& a, const ParameterHintFrame& b) {
+                return a.m_parenBegin < b.m_parenBegin;
+            });
+    }
+
+    void ParameterHintStack::syncWithBufferAndCursor(
+        const Buffer& buffer,
+        const size_t cursorByteOffset) noexcept
+    {
+        if (m_frames.empty()) return;
+
+        const size_t totalBytes{ buffer.m_data.logicalSize() };
+
+        std::erase_if(m_frames, [&](ParameterHintFrame& frame) {
+            if (frame.m_buffer != &buffer)
+            {
+                return true;
+            }
+
+            // Fast path: '(' is still anchored at m_parenBegin.
+            // Fallback: handle small shifts on the same line (e.g. indentation adjustments).
+            if (!matchesFunctionCallAt(buffer, frame.m_parenBegin, frame.m_functionName))
+            {
+                constexpr size_t kSearchRadius{ 64ULL };
+                const size_t lo{ (frame.m_parenBegin > kSearchRadius) ? (frame.m_parenBegin - kSearchRadius) : 0ULL };
+                const size_t hi{ std::min(totalBytes, frame.m_parenBegin + kSearchRadius) };
+                bool relocated{ false };
+
+                for (size_t cand{ lo }; cand < hi; ++cand)
+                {
+                    if (!matchesFunctionCallAt(buffer, cand, frame.m_functionName)) continue;
+                    const size_t candClose{ findMatchingCloseParen(buffer, cand) };
+                    if (candClose != static_cast<size_t>(-1) &&
+                        cursorByteOffset > cand &&
+                        cursorByteOffset <= candClose)
+                    {
+                        frame.m_parenBegin = cand;
+                        relocated = true;
+                        break;
+                    }
+                }
+
+                if (!relocated)
+                {
+                    return true;
+                }
+            }
+
+            const size_t closeParen{ findMatchingCloseParen(buffer, frame.m_parenBegin) };
+            if (closeParen == static_cast<size_t>(-1))
+            {
+                return true;
+            }
+
+            return cursorByteOffset <= frame.m_parenBegin || cursorByteOffset > closeParen;
+        });
+    }
 
     bool shouldAutoTriggerCompletion(
         const char32_t insertedChar,
@@ -206,6 +464,158 @@ namespace rogue
         return out;
     }
 
+    PopupRect computeParameterHintPopupRect(
+        const ParameterHintFrame& frame,
+        const uint32_t anchorX,
+        const uint32_t anchorY,
+        const uint32_t layoutX,
+        const uint32_t layoutY,
+        const uint32_t layoutWidth,
+        const uint32_t layoutHeight)
+    {
+        if (layoutWidth < 4U || layoutHeight == 0U ||
+            (frame.m_functionName.empty() && frame.m_parameters.empty()))
+        {
+            return PopupRect{};
+        }
+
+        const size_t maxBoxWidth{ std::min<size_t>(layoutWidth, kMaxParamHintWidth) };
+        const size_t maxInnerCols{ (maxBoxWidth > 2ULL) ? (maxBoxWidth - 2ULL) : 1ULL };
+        const std::vector<std::string> lines{ wrapParameterHintLines(frame, maxInnerCols) };
+        if (lines.empty())
+        {
+            return PopupRect{};
+        }
+
+        size_t longestLine{ 0ULL };
+        for (const std::string& l : lines)
+        {
+            longestLine = std::max(longestLine, l.size());
+        }
+
+        const uint32_t finalWidth{
+            std::min<uint32_t>(layoutWidth, static_cast<uint32_t>(longestLine + 2ULL))
+        };
+        const uint32_t desiredHeight{ static_cast<uint32_t>(lines.size()) };
+
+        const uint32_t layoutBottom{ layoutY + layoutHeight };
+        const uint32_t layoutRight{ layoutX + layoutWidth };
+        const uint32_t clampedAnchorY{ std::clamp(anchorY, layoutY, layoutBottom - 1U) };
+
+        const uint32_t rowsBelow{ (clampedAnchorY + 1U < layoutBottom) ? (layoutBottom - (clampedAnchorY + 1U)) : 0U };
+        const uint32_t rowsAbove{ (clampedAnchorY > layoutY) ? (clampedAnchorY - layoutY) : 0U };
+
+        uint32_t x{ std::max(anchorX, layoutX) };
+        uint32_t y{ clampedAnchorY };
+        uint32_t height{ 1U };
+
+        if (desiredHeight == 1U && (x + finalWidth) <= layoutRight)
+        {
+            height = 1U;
+            y = clampedAnchorY;
+        }
+        else
+        {
+            const uint32_t maxStartX{ (layoutRight > finalWidth) ? (layoutRight - finalWidth) : layoutX };
+            x = std::min(x, maxStartX);
+
+            if (rowsBelow >= desiredHeight || (rowsBelow > 0U && rowsBelow >= rowsAbove))
+            {
+                height = std::min(desiredHeight, rowsBelow);
+                y = clampedAnchorY + 1U;
+            }
+            else if (rowsAbove > 0U)
+            {
+                height = std::min(desiredHeight, rowsAbove);
+                y = clampedAnchorY - height;
+            }
+            else
+            {
+                height = 1U;
+                y = clampedAnchorY;
+            }
+        }
+
+        return PopupRect{ x, y, finalWidth, height, false };
+    }
+
+    void renderParameterHintPopupBuffer(
+        const ParameterHintFrame& frame,
+        const size_t maxWidth,
+        const size_t maxRows,
+        Buffer& outBuffer)
+    {
+        outBuffer.clear();
+        outBuffer.setFilePath("[Params]");
+        outBuffer.m_language = Language::None;
+
+        if (maxWidth < 2ULL || maxRows == 0ULL ||
+            (frame.m_functionName.empty() && frame.m_parameters.empty()))
+        {
+            outBuffer.m_isDirty = false;
+            outBuffer.m_modified = false;
+            return;
+        }
+
+        const size_t innerCols{ maxWidth - 2ULL };
+        const std::vector<std::string> lines{ wrapParameterHintLines(frame, innerCols) };
+        const size_t rowCount{ std::min(lines.size(), maxRows) };
+        if (rowCount == 0ULL)
+        {
+            outBuffer.m_isDirty = false;
+            outBuffer.m_modified = false;
+            return;
+        }
+
+        std::string fullText;
+        fullText.reserve(rowCount * (maxWidth + 1ULL));
+
+        for (size_t r{ 0ULL }; r < rowCount; ++r)
+        {
+            if (r > 0ULL) fullText.push_back('\n');
+
+            fullText.push_back(' ');
+            const std::string& content{ lines[r] };
+            const size_t take{ std::min(content.size(), innerCols) };
+            fullText.append(content.data(), take);
+
+            const size_t used{ 1ULL + take };
+            if (used < maxWidth)
+            {
+                fullText.append(maxWidth - used, ' ');
+            }
+        }
+
+        outBuffer.m_data.insert(fullText);
+        outBuffer.m_data.moveCursor(0ULL);
+
+        const size_t totalBytes{ fullText.size() };
+        const size_t bitWords{ (totalBytes + 63ULL) / 64ULL };
+        outBuffer.m_bold.assign(bitWords, 0ULL);
+        outBuffer.m_italic.assign(bitWords, 0ULL);
+        outBuffer.m_underline.assign(bitWords, 0ULL);
+
+        appendBgRun(outBuffer, 0U, static_cast<uint32_t>(totalBytes), ACCENT_GREY);
+        appendFgRun(outBuffer, 0U, static_cast<uint32_t>(totalBytes), SYNTAX_TYPE_BUILTIN);
+
+        if (!frame.m_functionName.empty())
+        {
+            const uint32_t fnStart{ 1U };
+            const uint32_t fnEnd{ std::min<uint32_t>(
+                static_cast<uint32_t>(maxWidth),
+                static_cast<uint32_t>(1ULL + frame.m_functionName.size())) };
+            if (fnStart < fnEnd)
+            {
+                appendFgRun(outBuffer, fnStart, fnEnd, SYNTAX_FUNCTION);
+                appendFgRun(outBuffer, fnEnd, static_cast<uint32_t>(totalBytes), SYNTAX_TYPE_BUILTIN);
+                outBuffer.toggleBoldSpan(fnStart, fnEnd);
+            }
+        }
+
+        outBuffer.m_isDirty = false;
+        outBuffer.m_modified = false;
+    }
+
     void renderCompletionPopupBuffer(
         const CompletionPopupState& state,
         const size_t maxWidth,
@@ -227,7 +637,6 @@ namespace rogue
         const size_t rowsCap{ std::min(visibleRows, total) };
         const size_t selected{ std::min(state.m_selectedIndex, total - 1UL) };
 
-        // Keep selected suggestion inside the visible slice [start, end)
         size_t start{ std::min(state.m_scrollOffset, total - rowsCap) };
         if (selected < start)
         {
@@ -273,8 +682,6 @@ namespace rogue
                 fullText.push_back('\n');
             }
 
-            // When growing upward, bottom row (count - 1) sits on cursor row -> render `start` (closest match) there,
-            // and render progressively lower-ranked matches (`start + 1`, `start + 2`, ...) moving upward!
             const size_t i{ state.m_growUpward ? (end - 1ULL - rowIdx) : (start + rowIdx) };
 
             const CompletionItem& item{ state.m_result.m_items[i] };
@@ -407,7 +814,6 @@ namespace rogue
         const uint32_t layoutRight{ layoutX + layoutWidth };
         const uint32_t clampedAnchorY{ std::clamp(anchorY, layoutY, layoutBottom - 1U) };
 
-        // Available rows strictly below and strictly above the cursor's row
         const uint32_t rowsBelow{ (clampedAnchorY + 1U < layoutBottom) ? (layoutBottom - (clampedAnchorY + 1U)) : 0U };
         const uint32_t rowsAbove{ (clampedAnchorY > layoutY) ? (clampedAnchorY - layoutY) : 0U };
 
@@ -418,7 +824,6 @@ namespace rogue
 
         if (x + finalWidth <= layoutRight)
         {
-            // Fits strictly to the right of cursor: share cursor's row so suggestion #0 aligns with it
             const uint32_t capacityDown{ 1U + rowsBelow };
             const uint32_t capacityUp{ 1U + rowsAbove };
 
@@ -437,7 +842,6 @@ namespace rogue
         }
         else
         {
-            // No room to the right: flush against right border and place strictly below (or above) cursor row
             x = (layoutRight > finalWidth) ? (layoutRight - finalWidth) : layoutX;
 
             if (rowsBelow >= desiredHeight || (rowsBelow > 0U && rowsBelow >= rowsAbove))
@@ -508,7 +912,7 @@ namespace rogue
         }
     }
 
-void openCompletionPopup(CompletionPopupState& state, CompletionResult result)
+    void openCompletionPopup(CompletionPopupState& state, CompletionResult result)
     {
         if (result.m_items.empty())
         {
@@ -538,8 +942,6 @@ void openCompletionPopup(CompletionPopupState& state, CompletionResult result)
             return false;
         }
 
-        // When growing upward, visual Up (delta < 0) advances away from cursor (0 -> 1 -> 2),
-        // and visual Down (delta > 0) moves back toward the cursor row (2 -> 1 -> 0).
         const int32_t effectiveDelta{ state.m_growUpward ? -delta : delta };
 
         const size_t count{ state.m_result.m_items.size() };
@@ -575,7 +977,7 @@ void openCompletionPopup(CompletionPopupState& state, CompletionResult result)
     bool applyCompletionToBuffer(
         Buffer& buffer,
         size_t& cursorByteOffset,
-        const CompletionPopupState& state)
+        CompletionPopupState& state)
     {
         const CompletionItem* item{ selectedCompletionItem(state) };
         if (!item || item->m_insertText.empty())
@@ -585,17 +987,51 @@ void openCompletionPopup(CompletionPopupState& state, CompletionResult result)
 
         std::string text{ buffer.m_data.toString() };
         const size_t start{ std::min(state.m_result.m_replaceStart, text.size()) };
-        const size_t end{ std::min(state.m_result.m_replaceEnd, text.size()) };
-        if (end < start)
-        {
-            return false;
-        }
+        const size_t end{ std::min(std::max(state.m_result.m_replaceEnd, start), text.size()) };
 
         text.replace(start, end - start, item->m_insertText);
         buffer.replaceText(text);
         buffer.markModified();
-        cursorByteOffset = start + item->m_insertText.size();
-        buffer.m_data.moveCursor(cursorByteOffset);
+
+        const size_t insertedLen{ item->m_insertText.size() };
+        const bool hasParens{
+            insertedLen >= 2ULL &&
+            item->m_insertText[insertedLen - 2ULL] == '(' &&
+            item->m_insertText.back() == ')'
+        };
+
+        if (hasParens)
+        {
+            const size_t openParenOffset{ start + insertedLen - 2ULL };
+            const size_t insideCursor{ openParenOffset + 1ULL };
+
+            cursorByteOffset = insideCursor;
+            buffer.m_data.moveCursor(insideCursor);
+
+            const std::string fnName{ item->m_insertText.substr(0ULL, insertedLen - 2ULL) };
+            const std::string params{
+                !item->m_ghostText.empty()
+                    ? item->m_ghostText
+                    : ((item->m_detail.find('(') != std::string::npos)
+                           ? extractFunctionParameterGhostText(item->m_detail)
+                           : std::string{})
+            };
+
+            state.m_parameterHints.pushOrReplace(ParameterHintFrame{
+                fnName.empty() ? item->m_label : fnName,
+                params,
+                &buffer,
+                openParenOffset
+            });
+        }
+        else
+        {
+            const size_t endCursor{ start + insertedLen };
+            cursorByteOffset = endCursor;
+            buffer.m_data.moveCursor(endCursor);
+        }
+
+        state.m_parameterHints.syncWithBufferAndCursor(buffer, cursorByteOffset);
         return true;
     }
 }

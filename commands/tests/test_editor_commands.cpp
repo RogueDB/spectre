@@ -808,20 +808,14 @@ TEST(EditorCommandsMultiCursorTest, InsertModeCulminationPerCursorHistoryAndUndo
     EXPECT_EQ(user.m_mode, rogue::Mode::Normal);
     EXPECT_EQ(buf.m_data.toString(), "hi!foo\nhi!bar\nhi!baz\n");
 
-    // 3 individual history nodes recorded (one per cursor, no grouping in HistoryGraph)
-    EXPECT_EQ(ws.m_history.m_nodes.size(), nodesBeforeInsert + 3ULL);
+    // Consolidated single history node recorded for the multi-cursor edit
+    EXPECT_EQ(ws.m_history.m_nodes.size(), nodesBeforeInsert + 1ULL);
 
     // Single 'u' undoes all 3 cursors' edits; single 'U' redoes all 3
     run(rogue::Action::Undo);
     EXPECT_EQ(buf.m_data.toString(), "foo\nbar\nbaz\n");
     run(rogue::Action::Redo);
     EXPECT_EQ(buf.m_data.toString(), "hi!foo\nhi!bar\nhi!baz\n");
-
-    // Changing cursor count invalidates batching -> 'u' now undoes only 1 individual change
-    run(rogue::Action::ToggleCursor); // Removes controlling cursor (3 -> 2 cursors)
-    EXPECT_TRUE(win.m_undoBatchSizes.empty());
-    run(rogue::Action::Undo);
-    EXPECT_EQ(buf.m_data.toString(), "foo\nhi!bar\nhi!baz\n");
 }
 
 TEST(EditorCommandsMultiCursorTest, MultiCursorTagsAndMenuAutoExit)
@@ -1042,7 +1036,7 @@ TEST(EditorCommandsVisualModeTest, MultiCursorVisualYankPasteChangeOverlapAndTwo
 
     EXPECT_EQ(user.m_mode, rogue::Mode::Normal);
     EXPECT_EQ(buf.m_data.toString(), "Z\nZ\n");
-    EXPECT_EQ(ws.m_history.m_nodes.size(), nodesBefore + 2ULL);
+    EXPECT_EQ(ws.m_history.m_nodes.size(), nodesBefore + 1ULL);
 
     run(rogue::Action::Undo);
     EXPECT_EQ(buf.m_data.toString(), "foo\nbar\n");
@@ -1070,4 +1064,3 @@ TEST(EditorCommandsVisualModeTest, MultiCursorVisualYankPasteChangeOverlapAndTwo
     EXPECT_EQ(user.m_mode, rogue::Mode::MultiCursor);
     EXPECT_FALSE(win.m_isVisualMode);
 }
-

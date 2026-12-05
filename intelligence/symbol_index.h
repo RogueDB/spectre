@@ -64,8 +64,6 @@ namespace rogue
         uint32_t m_inheritanceDepth{ 0U }; // 0 = direct member, 1+ = inherited
     };
 
-    [[nodiscard]] std::string normalizeRelativePath(std::string_view path);
-
     // Two-way file path <-> auto-incrementing uint32_t ID lookup (0 = invalid)
     class FilePathTable
     {

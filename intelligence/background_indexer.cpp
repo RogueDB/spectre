@@ -4,6 +4,8 @@
 #include <unordered_set>
 #include <utility>
 
+#include "algorithms/metrics.h"
+
 namespace rogue
 {
     unsigned int computeWorkerCount(
