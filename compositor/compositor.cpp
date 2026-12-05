@@ -182,7 +182,8 @@ namespace rogue
             const uint32_t screenRows) noexcept
         {
             const Window& win{ workspace.getActiveWindow() };
-            if (win.m_width <= win.m_gutterWidth || win.m_height <= 1U ||
+            const uint32_t headerRows{ win.m_showHeader ? 1U : 0U };
+            if (win.m_width <= win.m_gutterWidth || win.m_height <= headerRows ||
                 screenCols == 0U || screenRows == 0U)
             {
                 return;
@@ -191,22 +192,36 @@ namespace rogue
             const Buffer& doc{ win.getDocument() };
             const size_t clampedCursor{ std::min(win.m_cursorIndex, doc.m_data.logicalSize()) };
 
-            const uint32_t visualRow{ win.getCursorVisualRow(clampedCursor) };
+            uint32_t visualRow{ 0U };
+            uint32_t visualCol{ 0U };
+            win.getCursorVisualPosition(clampedCursor, visualRow, visualCol);
+
             if (visualRow < win.m_scrollOffset) return;
 
             const uint32_t displayRow{ visualRow - win.m_scrollOffset };
             const uint32_t textHeight{ win.getTextHeight() };
             if (displayRow >= textHeight) return;
 
-            const uint32_t winRow{ 1U + displayRow }; // Row 0 is the window header
-            const uint32_t visualCol{ getCursorVisualColumn(doc, clampedCursor) };
             const uint32_t usableWidth{ win.getTextWidth() };
             if (usableWidth == 0U) return;
 
+            const uint32_t winRow{ headerRows + displayRow };
             const uint32_t winCol{ win.m_gutterWidth + std::min(visualCol, usableWidth - 1U) };
             const uint32_t screenRow{ win.m_y + winRow };
             const uint32_t screenCol{ win.m_x + winCol };
             if (screenRow >= screenRows || screenCol >= screenCols) return;
+
+            // Do not paint cursor highlight through an overlay popup covering this screen cell
+            for (const Window& overlay : workspace.m_overlays)
+            {
+                if (overlay.m_depth > win.m_depth &&
+                    overlay.m_width > 0U && overlay.m_height > 0U &&
+                    screenCol >= overlay.m_x && screenCol < (overlay.m_x + overlay.m_width) &&
+                    screenRow >= overlay.m_y && screenRow < (overlay.m_y + overlay.m_height))
+                {
+                    return;
+                }
+            }
 
             const uint32_t idx{ (screenRow * screenCols) + screenCol };
             if (idx < physicalBack.m_background.size() && idx < physicalBack.m_foreground.size())
