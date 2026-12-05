@@ -1065,7 +1065,11 @@ namespace rogue
 
                 if (codepoint == U'\n')
                 {
-                    if (visualColumn >= usableWidth)
+                    const bool hasCursorOnNewline{
+                        drawCursor &&
+                        (charByteOffset == cursorByteOffset || hasSecondaryCursorAt(charByteOffset))
+                    };
+                    if (hasCursorOnNewline && visualColumn >= usableWidth)
                     {
                         isContinuation = true;
                         rowFilled = true;
@@ -1158,23 +1162,23 @@ namespace rogue
                 byteOffset = step;
             }
 
-            if (byteOffset == totalBytes && !rowFilled)
+            if (byteOffset == totalBytes && !rowFilled && drawCursor)
             {
-                if (visualColumn >= usableWidth && (displayRow + 1U < textHeight))
+                const bool hasCursorAtEof{
+                    byteOffset == cursorByteOffset || hasSecondaryCursorAt(byteOffset)
+                };
+                if (hasCursorAtEof && visualColumn >= usableWidth && (displayRow + 1U < textHeight))
                 {
                     isContinuation = true;
                     continue;
                 }
-                if (drawCursor)
+                if (byteOffset == cursorByteOffset)
                 {
-                    if (byteOffset == cursorByteOffset)
-                    {
-                        renderPhantomCursor(screenRow, visualColumn, false);
-                    }
-                    else if (hasSecondaryCursorAt(byteOffset))
-                    {
-                        renderPhantomCursor(screenRow, visualColumn, true);
-                    }
+                    renderPhantomCursor(screenRow, visualColumn, false);
+                }
+                else if (hasSecondaryCursorAt(byteOffset))
+                {
+                    renderPhantomCursor(screenRow, visualColumn, true);
                 }
             }
 
