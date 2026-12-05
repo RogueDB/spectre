@@ -135,7 +135,7 @@ namespace rogue
 
         [[nodiscard]] bool shouldSkipDirectoryName(const std::string_view name) noexcept
         {
-            return name == ".git" || name == ".jj" || name == ".svn" ||
+            return name == ".git" || name == ".jj" || name == ".svn" || name == ".spectre" ||
                    name == "node_modules" || name == "target" || name == "build" || name.starts_with("bazel-");
         }
 
@@ -443,25 +443,18 @@ namespace rogue
         m_rootNode.m_window = &m_rootWindow;
         m_root = &m_rootNode;
         m_activeWindow = &m_rootWindow;
-
-        m_history.setBaseResolver(
-            [this](const std::string_view commitId, const std::string_view fileKey) -> std::optional<std::string>
-            {
-                if (!commitId.empty() && !isVirtualBufferPath(fileKey))
-                {
-                    return m_jjClient.showFileAtRevision(commitId, fileKey);
-                }
-                return std::nullopt;
-            });
-
-        if (const auto baseCommit{ m_jjClient.getBaseCommitId() }; baseCommit.has_value())
-        {
-            m_history.resetForNewCommit(*baseCommit);
-        }
     }
 
     Workspace::~Workspace()
     {
+        for (const Buffer* buf : m_openBuffers)
+        {
+            if (buf && !isVirtualBufferPath(buf->m_filePath))
+            {
+                m_history.saveFileHistory(m_activeDirectory, historyKeyFor(*buf));
+            }
+        }
+
         dismissCompletionPopup();
         clearParameterHints();
         m_backgroundIndexer.stop();
@@ -606,6 +599,10 @@ namespace rogue
 
         if (m_pendingEdit.m_active && m_pendingEdit.m_buffer == target) commitEditCapture(*target);
         autoSaveBuffer(*target);
+        if (!isVirtualBufferPath(target->m_filePath))
+        {
+            m_history.saveFileHistory(m_activeDirectory, historyKeyFor(*target));
+        }
         std::erase(m_openBuffers, target);
 
         Buffer& fallback{ m_openBuffers.empty() ? m_defaultBuffer : *m_openBuffers.back() };
@@ -659,14 +656,17 @@ namespace rogue
     {
         for (Buffer* buf : m_openBuffers)
         {
-            if (buf) autoSaveBuffer(*buf);
+            if (!buf) continue;
+            autoSaveBuffer(*buf);
+            if (!isVirtualBufferPath(buf->m_filePath))
+            {
+                m_history.saveFileHistory(m_activeDirectory, historyKeyFor(*buf));
+            }
         }
     }
 
     void Workspace::reanchorTrackedBuffers(const bool reloadFromDisk)
     {
-        m_history.resetForNewCommit(m_jjClient.getBaseCommitId().value_or(std::string{}));
-
         for (Buffer* buf : m_openBuffers)
         {
             if (!buf || isVirtualBufferPath(buf->m_filePath)) continue;
@@ -688,7 +688,7 @@ namespace rogue
                 buf->m_modified = false;
                 refreshBufferSymbols(*buf);
             }
-            anchorBufferHistory(*buf, true);
+            m_history.discardFileHistory(historyKeyFor(*buf), buf->m_data.toString());
         }
     }
 
@@ -738,15 +738,33 @@ namespace rogue
 
     void Workspace::anchorBufferHistory(const Buffer& buffer, const bool captureDiskAnchor)
     {
-        (void)captureDiskAnchor;
-        m_history.reanchorFile(historyKeyFor(buffer), buffer.m_data.toString());
+        const std::string fileKey{ historyKeyFor(buffer) };
+        const std::string text{ buffer.m_data.toString() };
+        if (captureDiskAnchor && !isVirtualBufferPath(buffer.m_filePath))
+        {
+            m_history.loadFileHistory(m_activeDirectory, fileKey, text);
+        }
+        else
+        {
+            m_history.discardFileHistory(fileKey, text);
+        }
     }
 
     std::string Workspace::prepareEditCapture(const Buffer& buffer, const std::string_view beforeText)
     {
         if (m_pendingEdit.m_active && m_pendingEdit.m_buffer) commitEditCapture(*m_pendingEdit.m_buffer);
         std::string fileKey{ historyKeyFor(buffer) };
-        if (!m_history.subtreeFor(fileKey)) m_history.registerFile(fileKey, beforeText);
+        if (!m_history.subtreeFor(fileKey))
+        {
+            if (!isVirtualBufferPath(buffer.m_filePath))
+            {
+                m_history.loadFileHistory(m_activeDirectory, fileKey, beforeText);
+            }
+            else
+            {
+                m_history.registerFile(fileKey, beforeText);
+            }
+        }
         return fileKey;
     }
 
@@ -843,7 +861,17 @@ namespace rogue
         if (beforeText == afterText) return std::nullopt;
 
         const std::string fileKey{ historyKeyFor(buffer) };
-        if (!m_history.subtreeFor(fileKey)) m_history.registerFile(fileKey, beforeText);
+        if (!m_history.subtreeFor(fileKey))
+        {
+            if (!isVirtualBufferPath(buffer.m_filePath))
+            {
+                m_history.loadFileHistory(m_activeDirectory, fileKey, beforeText);
+            }
+            else
+            {
+                m_history.registerFile(fileKey, beforeText);
+            }
+        }
 
         const TextDiff diff{ computeTextDiff(beforeText, afterText) };
         const auto recordedId{ m_history.recordChange(
@@ -1513,4 +1541,4 @@ R"(=============================================================================
         overlay->setBounds(rect.m_x, rect.m_y, rect.m_width, rect.m_height, 1U);
         overlay->render(0U, static_cast<size_t>(-1), false);
     }
-}
+} 

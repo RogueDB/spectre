@@ -11,7 +11,6 @@
 
 #include "actor/input.h"
 #include "actor/user.h"
-#include "algorithms/history.h"
 #include "commands/menu_dispatch.h"
 #include "commands/replace_workflow.h"
 #include "compositor/compositor.h"
@@ -91,7 +90,6 @@ namespace
     {
         ws.setActiveDirectory(dir.string());
         ws.m_jjClient = rogue::JjClient{ dir, makeNoopJjRunner() };
-        ws.m_history.resetForNewCommit("");
     }
 
     [[nodiscard]] rogue::MenuOption makeMenuOption(
@@ -128,7 +126,6 @@ TEST(MenuDispatchTest, RefreshGraphMenuPreviewCoversJujutsuAndLocalHistoryBranch
             return rogue::JjCommandOutput{ 1, {} };
         }
     };
-    ws.m_history.resetForNewCommit("");
 
     // Jujutsu backend: empty rows -> cursorRow() is nullptr, early return preserves existing preview
     comp.m_graphMenu.m_backend = rogue::GraphBackend::Jujutsu;
@@ -153,7 +150,7 @@ TEST(MenuDispatchTest, RefreshGraphMenuPreviewCoversJujutsuAndLocalHistoryBranch
     rogue::refreshGraphMenuPreview(comp);
     EXPECT_EQ(comp.m_graphPreviewBuffer.m_data.toString(), "(no diff)");
 
-    // LocalHistory backend: diff preview mode -> Language::None; state preview mode -> syntax highlighted C++
+    // LocalHistory backend: diff preview mode -> Language::None; non-diff mode -> Language::Cpp
     rogue::Buffer& cppBuf{ ws.createBuffer("sample.cpp") };
     cppBuf.m_data.insert("int x = 1;\n");
     ws.anchorBufferHistory(cppBuf, false);
@@ -166,13 +163,13 @@ TEST(MenuDispatchTest, RefreshGraphMenuPreviewCoversJujutsuAndLocalHistoryBranch
     comp.m_graphMenu.m_showDiffPreview = true;
     rogue::refreshGraphMenuPreview(comp);
     EXPECT_EQ(comp.m_graphPreviewBuffer.m_language, rogue::Language::None);
+    EXPECT_NE(comp.m_graphPreviewBuffer.m_data.toString().find("=== Removed ==="), std::string::npos);
     EXPECT_NE(comp.m_graphPreviewBuffer.m_data.toString().find("=== Added ==="), std::string::npos);
 
     comp.m_graphMenu.m_showDiffPreview = false;
     rogue::refreshGraphMenuPreview(comp);
     EXPECT_EQ(comp.m_graphPreviewBuffer.m_language, rogue::Language::Cpp);
-    EXPECT_EQ(comp.m_graphPreviewBuffer.m_data.toString(), "int x = 2;\n");
-    EXPECT_EQ(comp.m_graphPreviewBuffer.getForeground(0U), rogue::SYNTAX_TYPE_BUILTIN);
+    EXPECT_NE(comp.m_graphPreviewBuffer.m_data.toString().find("=== Added ==="), std::string::npos);
 
     // LocalHistory backend: empty rows (cur == nullptr) sets Language::None safely
     comp.m_graphMenu.m_rows.clear();
@@ -220,7 +217,7 @@ TEST(MenuDispatchTest, OpenHistoryMenuCoversPendingEditsAnchoringDriftAndStateRe
     EXPECT_FALSE(comp.m_graphMenu.m_anchorB.has_value());
     EXPECT_TRUE(comp.m_graphMenu.m_statusMessage.empty());
     EXPECT_EQ(comp.m_graphMenu.m_fileKey, diskFile.string());
-    EXPECT_FALSE(ws.m_history.hasExternalChanges(diskFile.string()));
+    EXPECT_GE(comp.m_graphMenu.m_rows.size(), 2ULL);
 
     // Case 2: Re-opening for the SAME file preserves anchorA, anchorB, statusMessage
     comp.m_graphMenu.m_anchorA = 1ULL;
@@ -231,29 +228,17 @@ TEST(MenuDispatchTest, OpenHistoryMenuCoversPendingEditsAnchoringDriftAndStateRe
     EXPECT_EQ(comp.m_graphMenu.m_anchorB, std::optional<uint64_t>{ 2ULL });
     EXPECT_EQ(comp.m_graphMenu.m_statusMessage, "keep me");
 
-    // Case 3: External disk mutation is ingested as a marked [ext] side-branch node without drift-locking
+    // Case 3: External disk mutation discards undo/redo history and re-anchors cleanly
     writeDiskFile(diskFile, "externally modified\n");
     std::filesystem::last_write_time(
         diskFile,
         std::filesystem::last_write_time(diskFile) + std::chrono::seconds(2));
     rogue::openHistoryMenu(comp);
-    EXPECT_TRUE(ws.m_history.hasExternalChanges(diskFile.string()));
+    ASSERT_EQ(comp.m_graphMenu.m_rows.size(), 1ULL);
+    EXPECT_TRUE(comp.m_graphMenu.m_rows[0].m_isRoot);
+    EXPECT_FALSE(ws.undoActiveBuffer());
 
-    bool foundExternalRow{ false };
-    for (const rogue::GraphRow& row : comp.m_graphMenu.m_rows)
-    {
-        if (ws.m_history.isExternalNode(row.m_nodeId))
-        {
-            foundExternalRow = true;
-            EXPECT_NE(row.m_summary.find("[ext]"), std::string::npos);
-            const auto extText{ ws.m_history.materializeNode(row.m_nodeId) };
-            ASSERT_TRUE(extText.has_value());
-            EXPECT_EQ(*extText, "externally modified\n");
-        }
-    }
-    EXPECT_TRUE(foundExternalRow);
-
-    // Case 4: Virtual buffer ("[No Name]") uses non-disk verifyIntegrity branch & resets anchors on file switch
+    // Case 4: Virtual buffer ("[No Name]") uses non-disk check & resets anchors on file switch
     rogue::Buffer& virtualBuf{ ws.createBuffer("[No Name]") };
     virtualBuf.m_data.insert("scratch\n");
     ws.anchorBufferHistory(virtualBuf, false);
@@ -535,7 +520,7 @@ TEST(MenuDispatchTest, AcceptActiveMenuCoversReplaceMacroEmptyOpenDefaultDiskAnd
 }
 
 // -----------------------------------------------------------------------------
-// 6. handleMenuCommand (GraphMenu): Filter Mode, Navigation, Rewind/Replay/Merge/Split & JJ
+// 6. handleMenuCommand (GraphMenu): Filter Mode, Navigation, Rewind & JJ
 // -----------------------------------------------------------------------------
 
 TEST(MenuDispatchTest, HandleMenuCommandExercisesGraphMenuFilterActionsAndTargets)

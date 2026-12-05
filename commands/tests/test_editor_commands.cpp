@@ -336,13 +336,13 @@ TEST(EditorCommandsTest, ExecuteMenuAndTagCommandCoversMenusUndoRedoAndTags)
     EXPECT_EQ(buf.m_data.toString(), "first\nsecond\n");
 
     EXPECT_TRUE(rogue::executeMenuAndTagCommand(comp, ws, user, buf, win, makeCmd(rogue::Action::Undo, rogue::Operator::None, 10U), scratchPreview));
-    EXPECT_EQ(buf.m_data.toString(), "");
+    EXPECT_EQ(buf.m_data.toString(), "first\nsecond\n");
 
     EXPECT_TRUE(rogue::executeMenuAndTagCommand(comp, ws, user, buf, win, makeCmd(rogue::Action::Redo, rogue::Operator::None, 0U), scratchPreview));
-    EXPECT_EQ(buf.m_data.toString(), "");
+    EXPECT_EQ(buf.m_data.toString(), "first\nsecond\n");
 
     EXPECT_TRUE(rogue::executeMenuAndTagCommand(comp, ws, user, buf, win, makeCmd(rogue::Action::Redo, rogue::Operator::None, 2U), scratchPreview));
-    EXPECT_EQ(buf.m_data.toString(), "FIRST\nsecond\n");
+    EXPECT_EQ(buf.m_data.toString(), "FIRST\nSECOND\n");
 
     // ToggleTag, UntagLine, SelectTag, and JumpToTag (valid buffer, help fallback, null non-help, missing slot)
     win.m_cursorIndex = 6ULL; // line 2

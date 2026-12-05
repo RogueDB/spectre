@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <fstream>
-#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -11,8 +10,8 @@ namespace rogue
 {
     namespace
     {
-        inline constexpr std::string_view kBinaryMagic{ "SHG2" };
-        inline constexpr uint32_t kMaxSerializedCount{ 16U * 1024U * 1024U };
+        inline constexpr std::string_view kBinaryMagic{ "SHG3" };
+        inline constexpr uint32_t kMaxSerializedCount{ 1024U * 1024U };
         inline constexpr size_t kPerNodeOverheadBytes{ 48ULL };
 
         [[nodiscard]] constexpr uint64_t mix64(uint64_t x) noexcept
@@ -41,34 +40,6 @@ namespace rogue
             }
             std::erase(outText, '\r');
             return true;
-        }
-
-        [[nodiscard]] constexpr bool isUtf8ContinuationByte(const char c) noexcept
-        {
-            return (static_cast<uint8_t>(c) & 0xC0U) == 0x80U;
-        }
-
-        void computeUtf8TrimmedBounds(
-            const std::string_view fromText,
-            const std::string_view toText,
-            size_t& outPrefix,
-            size_t& outSuffix) noexcept
-        {
-            const size_t minLen{ std::min(fromText.size(), toText.size()) };
-            size_t prefix{ 0ULL };
-            while (prefix < minLen && fromText[prefix] == toText[prefix]) ++prefix;
-            while (prefix > 0ULL && prefix < minLen && isUtf8ContinuationByte(fromText[prefix])) --prefix;
-
-            size_t suffix{ 0ULL };
-            while (suffix < (minLen - prefix) &&
-                   fromText[fromText.size() - 1ULL - suffix] == toText[toText.size() - 1ULL - suffix])
-            {
-                ++suffix;
-            }
-            while (suffix > 0ULL && isUtf8ContinuationByte(fromText[fromText.size() - suffix])) --suffix;
-
-            outPrefix = prefix;
-            outSuffix = suffix;
         }
 
         [[nodiscard]] HistoryAction mapCommandsToAction(
@@ -159,11 +130,6 @@ namespace rogue
                 return true;
             }
         };
-
-        [[nodiscard]] constexpr size_t saturatingSub(const size_t a, const size_t b) noexcept
-        {
-            return (a > b) ? (a - b) : 0ULL;
-        }
     } // namespace
 
     StateHash computeStateHash(const std::string_view content) noexcept
@@ -215,13 +181,6 @@ namespace rogue
         ensureGlobalRoot();
     }
 
-    HistoryGraph::HistoryGraph(std::string baseCommitId, BaseContentResolver resolver)
-        : m_baseCommitId(std::move(baseCommitId))
-        , m_baseResolver(std::move(resolver))
-    {
-        ensureGlobalRoot();
-    }
-
     void HistoryGraph::ensureGlobalRoot()
     {
         if (!m_nodes.empty()) return;
@@ -231,59 +190,26 @@ namespace rogue
         m_undoParent.push_back(kNoHistoryNode);
     }
 
-    void HistoryGraph::resetForNewCommit(std::string newBaseCommitId)
-    {
-        m_baseCommitId = std::move(newBaseCommitId);
-        m_nodes.clear();
-        m_edges.clear();
-        m_primaryParent.clear();
-        m_preferredChild.clear();
-        m_undoParent.clear();
-        m_files.clear();
-        m_fileRootToKey.clear();
-        ensureGlobalRoot();
-    }
-
-    void HistoryGraph::setBaseResolver(BaseContentResolver resolver) noexcept
-    {
-        m_baseResolver = std::move(resolver);
-    }
-
-    std::optional<std::string> HistoryGraph::resolveBaseText(const std::string& fileKey) const
-    {
-        if (m_baseResolver)
-        {
-            if (auto text{ m_baseResolver(m_baseCommitId, fileKey) }; text.has_value()) return text;
-        }
-        return std::string{};
-    }
-
     uint64_t HistoryGraph::registerFile(std::string fileKey, const std::string_view workingText)
     {
-        reanchorFile(fileKey, workingText);
+        discardFileHistory(fileKey, workingText);
         return m_files[fileKey].m_rootNodeId;
     }
 
-    void HistoryGraph::reanchorFile(const std::string& fileKey, const std::string_view workingText)
+    void HistoryGraph::discardFileHistory(const std::string& fileKey, const std::string_view currentBufferText)
     {
         ensureGlobalRoot();
 
-        const std::string baseText{ resolveBaseText(fileKey).value_or(std::string{}) };
         const uint64_t fileRootId{ appendNodeWithEdge(kGlobalCommitRootId, Change{}, kNoHistoryNode) };
         m_fileRootToKey[fileRootId] = fileKey;
 
         FileSubtreeState& sub{ m_files[fileKey] };
         sub.m_rootNodeId = fileRootId;
         sub.m_currentNodeId = fileRootId;
-        sub.m_baseHash = computeStateHash(baseText);
+        sub.m_currentHash = computeStateHash(currentBufferText);
+        sub.m_changeCount = 0ULL;
         sub.m_redoStack.clear();
         m_activeFile = fileKey;
-
-        if (workingText != baseText)
-        {
-            sub.m_currentNodeId = appendNodeWithEdge(
-                fileRootId, computeDiffChange(baseText, workingText, std::nullopt, false), fileRootId);
-        }
     }
 
     const FileSubtreeState* HistoryGraph::subtreeFor(const std::string& fileKey) const noexcept
@@ -340,48 +266,7 @@ namespace rogue
         return rootId.has_value() && *rootId == sub->m_rootNodeId;
     }
 
-    std::optional<uint64_t> HistoryGraph::findExternalChildMatching(
-        const uint64_t parentNodeId,
-        const std::string_view parentText,
-        const std::string_view targetText) const
-    {
-        for (const uint64_t childId : childrenOf(parentNodeId))
-        {
-            if (childId >= m_nodes.size() || !m_nodes[childId].m_isExternal) continue;
-            std::string candidate{ parentText };
-            if (applyDelta(candidate, m_nodes[childId]) && candidate == targetText) return childId;
-        }
-        return std::nullopt;
-    }
-
-    Change HistoryGraph::computeDiffChange(
-        const std::string_view fromText,
-        const std::string_view toText,
-        const std::optional<HistoryAction> explicitAction,
-        const bool isExternal)
-    {
-        if (fromText == toText)
-        {
-            return Change{ 0U, 0U, {}, explicitAction.value_or(HistoryAction::None), isExternal };
-        }
-
-        size_t prefix{ 0ULL };
-        size_t suffix{ 0ULL };
-        computeUtf8TrimmedBounds(fromText, toText, prefix, suffix);
-
-        const uint32_t erasedCount{ static_cast<uint32_t>(fromText.size() - prefix - suffix) };
-        const std::string_view replView{ toText.substr(prefix, toText.size() - prefix - suffix) };
-
-        return Change{
-            static_cast<uint32_t>(prefix),
-            erasedCount,
-            std::string{ replView },
-            explicitAction.value_or(classifyDiffAction(erasedCount, replView)),
-            isExternal
-        };
-    }
-
-    std::optional<uint64_t> HistoryGraph::syncExternalChanges(
+    DriftStatus HistoryGraph::verifyOrDiscardExternalChanges(
         const std::string& fileKey,
         const std::string_view currentBufferText,
         const std::optional<std::filesystem::path>& trackedFile)
@@ -389,87 +274,29 @@ namespace rogue
         auto* sub{ subtreeFor(fileKey) };
         if (!sub)
         {
-            registerFile(fileKey, currentBufferText);
-            return std::nullopt;
+            discardFileHistory(fileKey, currentBufferText);
+            return DriftStatus::Clean;
         }
 
-        if (sub->m_cachedNodeId != sub->m_currentNodeId || sub->m_cachedNodeId == 0ULL)
+        const StateHash liveHash{ computeStateHash(currentBufferText) };
+        if (liveHash != sub->m_currentHash)
         {
-            const auto replayedCurrent{ materializeNode(sub->m_currentNodeId) };
-            if (!replayedCurrent.has_value())
-            {
-                reanchorFile(fileKey, currentBufferText);
-                return std::nullopt;
-            }
-            sub->m_cachedNodeId = sub->m_currentNodeId;
-            sub->m_cachedText = *replayedCurrent;
-        }
-
-        std::optional<uint64_t> createdId{ std::nullopt };
-
-        if (sub->m_cachedText != currentBufferText)
-        {
-            uint64_t nextId{ 0ULL };
-            if (const auto existing{ findExternalChildMatching(sub->m_currentNodeId, sub->m_cachedText, currentBufferText) };
-                existing.has_value())
-            {
-                m_preferredChild[sub->m_currentNodeId] = *existing;
-                nextId = *existing;
-            }
-            else
-            {
-                Change extDiff{ computeDiffChange(sub->m_cachedText, currentBufferText, std::nullopt, true) };
-                nextId = appendNodeWithEdge(sub->m_currentNodeId, std::move(extDiff), sub->m_currentNodeId, true);
-                createdId = nextId;
-            }
-
-            sub->m_currentNodeId = nextId;
-            sub->m_redoStack.clear();
-            sub->m_cachedNodeId = nextId;
-            sub->m_cachedText.assign(currentBufferText);
+            discardFileHistory(fileKey, currentBufferText);
+            return DriftStatus::ExternalChangeDiscarded;
         }
 
         if (trackedFile.has_value())
         {
             std::string diskText{};
             if (readNormalizedFileText(*trackedFile, diskText) &&
-                diskText != currentBufferText &&
-                !findExternalChildMatching(sub->m_currentNodeId, currentBufferText, diskText).has_value())
+                computeStateHash(diskText) != liveHash)
             {
-                Change diskDiff{ computeDiffChange(currentBufferText, diskText, std::nullopt, true) };
-                createdId = appendNodeWithEdge(sub->m_currentNodeId, std::move(diskDiff), sub->m_currentNodeId, false);
+                discardFileHistory(fileKey, diskText);
+                return DriftStatus::ExternalChangeDiscarded;
             }
         }
 
-        return createdId;
-    }
-
-    DriftStatus HistoryGraph::verifyIntegrity(
-        const std::string& fileKey,
-        const std::string_view currentBufferText,
-        const std::optional<std::filesystem::path>& trackedFile)
-    {
-        syncExternalChanges(fileKey, currentBufferText, trackedFile);
-        const auto* sub{ subtreeFor(fileKey) };
-        const auto baseOpt{ sub ? resolveBaseText(fileKey) : std::nullopt };
-        return (baseOpt.has_value() && computeStateHash(*baseOpt) == sub->m_baseHash)
-            ? DriftStatus::Clean
-            : DriftStatus::BaseHashMismatch;
-    }
-
-    bool HistoryGraph::isExternalNode(const uint64_t nodeId) const noexcept
-    {
-        return nodeId < m_nodes.size() && m_nodes[nodeId].m_isExternal;
-    }
-
-    bool HistoryGraph::hasExternalChanges(const std::string& fileKey) const noexcept
-    {
-        if (!subtreeFor(fileKey)) return false;
-        for (size_t id{ 1ULL }; id < m_nodes.size(); ++id)
-        {
-            if (m_nodes[id].m_isExternal && nodeBelongsToFile(static_cast<uint64_t>(id), fileKey)) return true;
-        }
-        return false;
+        return DriftStatus::Clean;
     }
 
     bool HistoryGraph::applyDelta(std::string& text, const Change& delta)
@@ -482,29 +309,20 @@ namespace rogue
         return true;
     }
 
-    bool HistoryGraph::deltasConflict(const Change& a, const Change& b) noexcept
+    bool HistoryGraph::applyInverseDelta(std::string& text, const Change& delta)
     {
-        const uint64_t aEnd{ static_cast<uint64_t>(a.m_begin) + std::max<uint64_t>(a.m_erasedCount, 1ULL) };
-        const uint64_t bEnd{ static_cast<uint64_t>(b.m_begin) + std::max<uint64_t>(b.m_erasedCount, 1ULL) };
-        return (a.m_begin < bEnd) && (b.m_begin < aEnd);
+        const size_t beginPos{ static_cast<size_t>(delta.m_begin) };
+        const size_t replLen{ delta.m_replacement.size() };
+        if (beginPos > text.size() || replLen > (text.size() - beginPos)) return false;
+
+        text.replace(beginPos, replLen, delta.m_beforeText);
+        return true;
     }
 
     std::optional<uint64_t> HistoryGraph::undoTargetOf(const uint64_t nodeId) const noexcept
     {
         if (nodeId >= m_undoParent.size() || m_undoParent[nodeId] == kNoHistoryNode) return std::nullopt;
         return m_undoParent[nodeId];
-    }
-
-    std::vector<Change> HistoryGraph::collectPathChanges(const uint64_t fromNodeId, const uint64_t toNodeId) const
-    {
-        const auto lineage{ lineageToNode(toNodeId) };
-        const auto it{ std::find(lineage.begin(), lineage.end(), fromNodeId) };
-        if (it == lineage.end()) return {};
-
-        std::vector<Change> out{};
-        out.reserve(static_cast<size_t>(std::distance(std::next(it), lineage.end())));
-        for (auto stepIt{ std::next(it) }; stepIt != lineage.end(); ++stepIt) out.push_back(m_nodes[*stepIt]);
-        return out;
     }
 
     uint64_t HistoryGraph::appendNodeWithEdge(
@@ -526,171 +344,44 @@ namespace rogue
         return newId;
     }
 
-    void HistoryGraph::pruneHistory(const HistoryPruneLimits& limits)
+    void HistoryGraph::pruneFileHistory(const std::string& fileKey)
     {
-        if (m_files.empty() || m_nodes.size() <= 1ULL) return;
+        const auto* sub{ subtreeFor(fileKey) };
+        if (!sub || sub->m_changeCount <= kMaxChangesPerFile) return;
 
-        struct PlannedFile
-        {
-            std::string m_fileKey{};
-            StateHash m_baseHash{};
-            uint64_t m_lastActivityId{ 0ULL };
-            bool m_isActiveFile{ false };
-            bool m_squashed{ false };
-            bool m_dropped{ false };
-            std::vector<uint64_t> m_spineIds{};
-            std::optional<Change> m_snapshotDelta{};
-            std::string m_currentText{};
-            bool m_hasCurrentText{ false };
-            size_t m_bytes{ 0ULL };
-        };
-
-        auto squashPlan = [&](PlannedFile& plan, const FileSubtreeState& sub) -> bool
-        {
-            if (plan.m_squashed) return false;
-
-            const bool cacheValid{ sub.m_cachedNodeId == sub.m_currentNodeId && sub.m_cachedNodeId != 0ULL };
-            const auto currentText{ cacheValid ? std::optional<std::string>{ sub.m_cachedText } : materializeNode(sub.m_currentNodeId) };
-            if (!currentText.has_value()) return false;
-
-            const std::string baseText{ resolveBaseText(plan.m_fileKey).value_or(std::string{}) };
-            plan.m_spineIds.clear();
-            plan.m_squashed = true;
-            plan.m_currentText = *currentText;
-            plan.m_hasCurrentText = true;
-            plan.m_snapshotDelta.reset();
-            plan.m_bytes = 0ULL;
-
-            if (*currentText != baseText)
-            {
-                Change snap{ computeDiffChange(baseText, *currentText, std::nullopt, false) };
-                plan.m_bytes = snap.m_replacement.size() + kPerNodeOverheadBytes;
-                plan.m_snapshotDelta = std::move(snap);
-            }
-            return true;
-        };
-
-        std::vector<PlannedFile> plans{};
-        plans.reserve(m_files.size());
-        size_t totalRepoBytes{ 0ULL };
-        size_t keptNodeCount{ 1ULL };
-        bool anyChangeNeeded{ false };
-
-        for (const auto& [fileKey, sub] : m_files)
-        {
-            PlannedFile plan{};
-            plan.m_fileKey = fileKey;
-            plan.m_baseHash = sub.m_baseHash;
-            plan.m_lastActivityId = sub.m_currentNodeId;
-            plan.m_isActiveFile = (fileKey == m_activeFile);
-
-            const auto lineage{ lineageToNode(sub.m_currentNodeId) };
-            if (lineage.size() > 1ULL)
-            {
-                plan.m_spineIds.assign(lineage.begin() + 1, lineage.end());
-                for (const uint64_t id : plan.m_spineIds)
-                {
-                    if (id < m_nodes.size()) plan.m_bytes += m_nodes[id].m_replacement.size() + kPerNodeOverheadBytes;
-                }
-            }
-
-            if (sub.m_cachedNodeId == sub.m_currentNodeId && sub.m_cachedNodeId != 0ULL)
-            {
-                plan.m_currentText = sub.m_cachedText;
-                plan.m_hasCurrentText = true;
-            }
-
-            if ((plan.m_spineIds.size() > limits.m_maxNodesPerFile || plan.m_bytes > limits.m_maxBytesPerFile) &&
-                squashPlan(plan, sub))
-            {
-                anyChangeNeeded = true;
-            }
-
-            keptNodeCount += 1ULL + (plan.m_squashed ? (plan.m_snapshotDelta.has_value() ? 1ULL : 0ULL) : plan.m_spineIds.size());
-            totalRepoBytes += plan.m_bytes + kPerNodeOverheadBytes;
-            plans.push_back(std::move(plan));
-        }
-
-        if (keptNodeCount < m_nodes.size()) anyChangeNeeded = true;
-
-        if (totalRepoBytes > limits.m_maxRepoBytes)
-        {
-            anyChangeNeeded = true;
-            std::vector<size_t> order(plans.size());
-            for (size_t i{ 0ULL }; i < plans.size(); ++i) order[i] = i;
-
-            std::sort(order.begin(), order.end(), [&](const size_t a, const size_t b) noexcept {
-                return (plans[a].m_isActiveFile != plans[b].m_isActiveFile)
-                    ? !plans[a].m_isActiveFile
-                    : (plans[a].m_lastActivityId < plans[b].m_lastActivityId);
-            });
-
-            for (const size_t idx : order)
-            {
-                if (totalRepoBytes <= limits.m_maxRepoBytes) break;
-                PlannedFile& plan{ plans[idx] };
-                if (plan.m_squashed || plan.m_spineIds.size() <= 1ULL) continue;
-
-                const size_t oldBytes{ plan.m_bytes };
-                if (squashPlan(plan, m_files.at(plan.m_fileKey)))
-                {
-                    totalRepoBytes = saturatingSub(totalRepoBytes, oldBytes) + plan.m_bytes;
-                }
-            }
-
-            for (const size_t idx : order)
-            {
-                if (totalRepoBytes <= limits.m_maxRepoBytes) break;
-                PlannedFile& plan{ plans[idx] };
-                if (plan.m_isActiveFile) continue;
-
-                totalRepoBytes = saturatingSub(totalRepoBytes, plan.m_bytes + kPerNodeOverheadBytes);
-                plan.m_dropped = true;
-            }
-        }
-
-        if (!anyChangeNeeded) return;
-
-        HistoryGraph rebuilt{ m_baseCommitId, m_baseResolver };
+        // Rebuild the graph keeping at most the most recent kMaxChangesPerFile nodes per file
+        HistoryGraph rebuilt{};
         rebuilt.m_activeFile = m_activeFile;
 
-        for (PlannedFile& plan : plans)
+        for (const auto& [key, state] : m_files)
         {
-            if (plan.m_dropped) continue;
-
             const uint64_t newRootId{ rebuilt.appendNodeWithEdge(kGlobalCommitRootId, Change{}, kNoHistoryNode) };
-            rebuilt.m_fileRootToKey[newRootId] = plan.m_fileKey;
+            rebuilt.m_fileRootToKey[newRootId] = key;
+
+            const auto lineage{ lineageToNode(state.m_currentNodeId) };
+            size_t startIdx{ 1ULL };
+            if (lineage.size() > (kMaxChangesPerFile + 1ULL))
+            {
+                startIdx = lineage.size() - kMaxChangesPerFile;
+            }
 
             uint64_t cursorId{ newRootId };
-            if (plan.m_squashed)
+            size_t keptCount{ 0ULL };
+            for (size_t i{ startIdx }; i < lineage.size(); ++i)
             {
-                if (plan.m_snapshotDelta.has_value())
-                {
-                    cursorId = rebuilt.appendNodeWithEdge(newRootId, std::move(*plan.m_snapshotDelta), newRootId);
-                }
-            }
-            else
-            {
-                for (const uint64_t oldId : plan.m_spineIds)
-                {
-                    cursorId = rebuilt.appendNodeWithEdge(cursorId, m_nodes[oldId], cursorId);
-                }
+                cursorId = rebuilt.appendNodeWithEdge(cursorId, m_nodes[lineage[i]], cursorId);
+                ++keptCount;
             }
 
             FileSubtreeState newSub{};
             newSub.m_rootNodeId = newRootId;
             newSub.m_currentNodeId = cursorId;
-            newSub.m_baseHash = plan.m_baseHash;
-            if (plan.m_hasCurrentText)
-            {
-                newSub.m_cachedNodeId = cursorId;
-                newSub.m_cachedText = std::move(plan.m_currentText);
-            }
-            rebuilt.m_files[plan.m_fileKey] = std::move(newSub);
+            newSub.m_currentHash = state.m_currentHash;
+            newSub.m_changeCount = keptCount;
+            rebuilt.m_files[key] = std::move(newSub);
         }
 
         *this = std::move(rebuilt);
-        m_commitsSincePrune = 0ULL;
     }
 
     std::optional<uint64_t> HistoryGraph::recordChange(
@@ -701,29 +392,44 @@ namespace rogue
         std::string replacement,
         const HistoryAction action)
     {
-        syncExternalChanges(fileKey, currentBufferText);
         auto* sub{ subtreeFor(fileKey) };
-        if (!sub) return std::nullopt;
+        if (!sub)
+        {
+            discardFileHistory(fileKey, currentBufferText);
+            sub = subtreeFor(fileKey);
+        }
+
+        const size_t beginPos{ static_cast<size_t>(begin) };
+        const size_t eraseLen{ static_cast<size_t>(erasedCount) };
+        if (beginPos > currentBufferText.size() || eraseLen > (currentBufferText.size() - beginPos))
+        {
+            return std::nullopt;
+        }
 
         const HistoryAction resolvedAction{
             (action != HistoryAction::None) ? action : classifyDiffAction(erasedCount, replacement)
         };
 
-        std::string checkText{ currentBufferText };
-        Change candidate{ begin, erasedCount, std::move(replacement), resolvedAction, false };
-        if (!applyDelta(checkText, candidate)) return std::nullopt;
+        Change candidate{};
+        candidate.m_begin = begin;
+        candidate.m_erasedCount = erasedCount;
+        candidate.m_beforeText.assign(currentBufferText.data() + beginPos, eraseLen);
+        candidate.m_replacement = std::move(replacement);
+        candidate.m_action = resolvedAction;
+
+        std::string afterText{ currentBufferText };
+        afterText.replace(beginPos, eraseLen, candidate.m_replacement);
 
         sub->m_redoStack.clear();
         const uint64_t prevId{ sub->m_currentNodeId };
         const uint64_t newId{ appendNodeWithEdge(prevId, std::move(candidate), prevId) };
         sub->m_currentNodeId = newId;
-        sub->m_cachedNodeId = newId;
-        sub->m_cachedText = std::move(checkText);
+        sub->m_currentHash = computeStateHash(afterText);
+        ++sub->m_changeCount;
 
-        if (++m_commitsSincePrune >= 32ULL)
+        if (sub->m_changeCount > kMaxChangesPerFile)
         {
-            m_commitsSincePrune = 0ULL;
-            pruneHistory();
+            pruneFileHistory(fileKey);
             if (const auto* updatedSub{ subtreeFor(fileKey) }) return updatedSub->m_currentNodeId;
         }
         return newId;
@@ -746,27 +452,29 @@ namespace rogue
         const std::string& fileKey,
         const std::string_view currentBufferText)
     {
-        if (!subtreeFor(fileKey)) return std::nullopt;
-        syncExternalChanges(fileKey, currentBufferText);
-
         auto* sub{ subtreeFor(fileKey) };
-        if (!sub || sub->m_currentNodeId >= m_nodes.size()) return std::nullopt;
+        if (!sub || sub->m_currentNodeId == sub->m_rootNodeId || sub->m_currentNodeId >= m_nodes.size())
+        {
+            return std::nullopt;
+        }
 
-        const uint64_t prevCurrentId{ sub->m_currentNodeId };
-        const auto targetId{ undoTargetOf(prevCurrentId) };
-        if (!targetId.has_value() || *targetId >= m_nodes.size()) return std::nullopt;
+        if (computeStateHash(currentBufferText) != sub->m_currentHash)
+        {
+            discardFileHistory(fileKey, currentBufferText);
+            return std::nullopt;
+        }
 
-        auto targetState{ materializeNode(*targetId) };
-        if (!targetState.has_value()) return std::nullopt;
+        const uint64_t curId{ sub->m_currentNodeId };
+        const auto parentId{ undoTargetOf(curId) };
+        if (!parentId.has_value() || *parentId >= m_nodes.size()) return std::nullopt;
 
-        Change forkNode{ computeDiffChange(currentBufferText, *targetState, HistoryAction::Undo, false) };
-        std::string checkText{ currentBufferText };
-        if (!applyDelta(checkText, forkNode) || checkText != *targetState) return std::nullopt;
+        std::string restored{ currentBufferText };
+        if (!applyInverseDelta(restored, m_nodes[curId])) return std::nullopt;
 
-        const uint64_t nextUndoTarget{ undoTargetOf(*targetId).value_or(kNoHistoryNode) };
-        sub->m_redoStack.push_back(prevCurrentId);
-        sub->m_currentNodeId = appendNodeWithEdge(prevCurrentId, std::move(forkNode), nextUndoTarget);
-        return targetState;
+        sub->m_redoStack.push_back(curId);
+        sub->m_currentNodeId = *parentId;
+        sub->m_currentHash = computeStateHash(restored);
+        return restored;
     }
 
     std::optional<std::string> HistoryGraph::redo(
@@ -774,50 +482,50 @@ namespace rogue
         const std::string_view currentBufferText,
         const std::optional<size_t> childBranchIdx)
     {
-        if (!subtreeFor(fileKey)) return std::nullopt;
-        syncExternalChanges(fileKey, currentBufferText);
-
         auto* sub{ subtreeFor(fileKey) };
         if (!sub || sub->m_currentNodeId >= m_nodes.size()) return std::nullopt;
 
+        if (computeStateHash(currentBufferText) != sub->m_currentHash)
+        {
+            discardFileHistory(fileKey, currentBufferText);
+            return std::nullopt;
+        }
+
+        uint64_t targetId{ kNoHistoryNode };
         if (!childBranchIdx.has_value() && !sub->m_redoStack.empty())
         {
-            const uint64_t prevCurrentId{ sub->m_currentNodeId };
-            const uint64_t redoTargetId{ sub->m_redoStack.back() };
-            if (redoTargetId >= m_nodes.size()) return std::nullopt;
-
-            auto targetState{ materializeNode(redoTargetId) };
-            if (!targetState.has_value()) return std::nullopt;
-
-            Change redoNode{ computeDiffChange(currentBufferText, *targetState, HistoryAction::Redo, false) };
-            std::string checkText{ currentBufferText };
-            if (!applyDelta(checkText, redoNode) || checkText != *targetState) return std::nullopt;
-
+            targetId = sub->m_redoStack.back();
             sub->m_redoStack.pop_back();
-            sub->m_currentNodeId = appendNodeWithEdge(prevCurrentId, std::move(redoNode), prevCurrentId);
-            return targetState;
         }
-
-        const auto children{ childrenOf(sub->m_currentNodeId) };
-        if (children.empty()) return std::nullopt;
-
-        uint64_t targetChild{ children.back() };
-        if (childBranchIdx.has_value())
+        else
         {
-            if (*childBranchIdx >= children.size()) return std::nullopt;
-            targetChild = children[*childBranchIdx];
-        }
-        else if (const auto pref{ m_preferredChild[sub->m_currentNodeId] };
-                 pref.has_value() && std::find(children.begin(), children.end(), *pref) != children.end())
-        {
-            targetChild = *pref;
+            const auto children{ childrenOf(sub->m_currentNodeId) };
+            if (children.empty()) return std::nullopt;
+
+            if (childBranchIdx.has_value())
+            {
+                if (*childBranchIdx >= children.size()) return std::nullopt;
+                targetId = children[*childBranchIdx];
+            }
+            else if (const auto pref{ m_preferredChild[sub->m_currentNodeId] };
+                     pref.has_value() && std::find(children.begin(), children.end(), *pref) != children.end())
+            {
+                targetId = *pref;
+            }
+            else
+            {
+                targetId = children.back();
+            }
         }
 
-        auto restored{ materializeNode(targetChild) };
-        if (!restored.has_value()) return std::nullopt;
+        if (targetId >= m_nodes.size()) return std::nullopt;
 
-        m_preferredChild[sub->m_currentNodeId] = targetChild;
-        sub->m_currentNodeId = targetChild;
+        std::string restored{ currentBufferText };
+        if (!applyDelta(restored, m_nodes[targetId])) return std::nullopt;
+
+        m_preferredChild[sub->m_currentNodeId] = targetId;
+        sub->m_currentNodeId = targetId;
+        sub->m_currentHash = computeStateHash(restored);
         return restored;
     }
 
@@ -827,204 +535,51 @@ namespace rogue
         const std::string_view currentBufferText)
     {
         if (!nodeBelongsToFile(targetNodeId, fileKey)) return std::nullopt;
-        syncExternalChanges(fileKey, currentBufferText);
 
         auto* sub{ subtreeFor(fileKey) };
-        auto restored{ sub ? materializeNode(targetNodeId) : std::nullopt };
-        if (!restored.has_value()) return std::nullopt;
+        if (!sub) return std::nullopt;
 
-        const auto lineage{ lineageToNode(targetNodeId) };
-        for (size_t i{ 0ULL }; i + 1ULL < lineage.size(); ++i)
+        if (computeStateHash(currentBufferText) != sub->m_currentHash)
         {
-            m_preferredChild[lineage[i]] = lineage[i + 1ULL];
+            discardFileHistory(fileKey, currentBufferText);
+            return std::nullopt;
+        }
+
+        if (targetNodeId == sub->m_currentNodeId)
+        {
+            return std::string{ currentBufferText };
+        }
+
+        const auto lca{ lowestCommonAncestor(sub->m_currentNodeId, targetNodeId) };
+        if (!lca.has_value()) return std::nullopt;
+
+        std::string working{ currentBufferText };
+
+        // Walk up from currentNodeId to LCA applying inverse deltas
+        for (uint64_t cur{ sub->m_currentNodeId }; cur != *lca; cur = m_primaryParent[cur])
+        {
+            if (cur >= m_nodes.size() || !applyInverseDelta(working, m_nodes[cur])) return std::nullopt;
+        }
+
+        // Walk down from LCA to targetNodeId applying forward deltas
+        const auto targetLineage{ lineageToNode(targetNodeId) };
+        const auto lcaIt{ std::find(targetLineage.begin(), targetLineage.end(), *lca) };
+        if (lcaIt == targetLineage.end()) return std::nullopt;
+
+        for (auto it{ std::next(lcaIt) }; it != targetLineage.end(); ++it)
+        {
+            if (*it >= m_nodes.size() || !applyDelta(working, m_nodes[*it])) return std::nullopt;
+        }
+
+        for (size_t i{ 0ULL }; i + 1ULL < targetLineage.size(); ++i)
+        {
+            m_preferredChild[targetLineage[i]] = targetLineage[i + 1ULL];
         }
 
         sub->m_redoStack.clear();
         sub->m_currentNodeId = targetNodeId;
-        return restored;
-    }
-
-    std::optional<std::string> HistoryGraph::materializeNode(const uint64_t nodeId) const
-    {
-        const std::string* fileKey{ fileKeyOfNode(nodeId) };
-        const FileSubtreeState* sub{ fileKey ? subtreeFor(*fileKey) : nullptr };
-        if (!sub) return std::nullopt;
-
-        const auto lineage{ lineageToNode(nodeId) };
-        auto baseOpt{ lineage.empty() ? std::nullopt : resolveBaseText(*fileKey) };
-        if (!baseOpt.has_value() || computeStateHash(*baseOpt) != sub->m_baseHash) return std::nullopt;
-
-        std::string working{ std::move(*baseOpt) };
-        for (size_t i{ 1ULL }; i < lineage.size(); ++i)
-        {
-            if (!applyDelta(working, m_nodes[lineage[i]])) return std::nullopt;
-        }
+        sub->m_currentHash = computeStateHash(working);
         return working;
-    }
-
-    std::optional<ReplayResult> HistoryGraph::replayOnto(
-        const std::string& fileKey,
-        const uint64_t targetParentId,
-        const std::vector<uint64_t>& sourceNodeIds,
-        const std::string_view currentBufferText)
-    {
-        if (sourceNodeIds.empty() || !nodeBelongsToFile(targetParentId, fileKey)) return std::nullopt;
-        syncExternalChanges(fileKey, currentBufferText);
-
-        auto* sub{ subtreeFor(fileKey) };
-        auto baseState{ sub ? materializeNode(targetParentId) : std::nullopt };
-        if (!baseState.has_value()) return std::nullopt;
-
-        std::string working{ std::move(*baseState) };
-        std::vector<Change> staged{};
-        staged.reserve(sourceNodeIds.size());
-
-        for (const uint64_t srcId : sourceNodeIds)
-        {
-            if (!nodeBelongsToFile(srcId, fileKey) || srcId == sub->m_rootNodeId) return std::nullopt;
-
-            Change cloned{ m_nodes[srcId] };
-            cloned.m_isExternal = false;
-            if (!applyDelta(working, cloned)) return std::nullopt;
-            staged.push_back(std::move(cloned));
-        }
-
-        uint64_t cursor{ targetParentId };
-        for (Change& ch : staged) cursor = appendNodeWithEdge(cursor, std::move(ch), cursor);
-
-        sub->m_redoStack.clear();
-        sub->m_currentNodeId = cursor;
-        return ReplayResult{ cursor, std::move(working) };
-    }
-
-    std::optional<SplitBranchesResult> HistoryGraph::splitBetweenBranches(
-        const std::string& fileKey,
-        const uint64_t splitBaseNodeId,
-        const uint64_t sourceNodeId,
-        const uint64_t targetNodeId,
-        const std::vector<size_t>& branchAIndices,
-        const std::vector<size_t>& branchBIndices,
-        const std::function<bool(const Change&, const Change&)>& sortLess,
-        const std::string_view currentBufferText)
-    {
-        if (!nodeBelongsToFile(splitBaseNodeId, fileKey) ||
-            !nodeBelongsToFile(sourceNodeId, fileKey) ||
-            !nodeBelongsToFile(targetNodeId, fileKey))
-        {
-            return std::nullopt;
-        }
-        syncExternalChanges(fileKey, currentBufferText);
-
-        auto* sub{ subtreeFor(fileKey) };
-        auto baseState{ sub ? materializeNode(splitBaseNodeId) : std::nullopt };
-        const std::vector<Change> pool{ collectPathChanges(sourceNodeId, targetNodeId) };
-        if (!baseState.has_value() || pool.empty()) return std::nullopt;
-
-        auto stageAndValidate = [&](const std::vector<size_t>& indices, std::vector<Change>& outNodes, std::string& outText) -> bool
-        {
-            outNodes.reserve(indices.size());
-            for (const size_t idx : indices)
-            {
-                if (idx >= pool.size()) return false;
-                outNodes.push_back(pool[idx]);
-            }
-            if (sortLess) std::stable_sort(outNodes.begin(), outNodes.end(), sortLess);
-
-            outText = *baseState;
-            for (const Change& ch : outNodes)
-            {
-                if (!applyDelta(outText, ch)) return false;
-            }
-            return true;
-        };
-
-        std::vector<Change> nodesA{}, nodesB{};
-        std::string textA{}, textB{};
-        if (!stageAndValidate(branchAIndices, nodesA, textA) ||
-            !stageAndValidate(branchBIndices, nodesB, textB))
-        {
-            return std::nullopt;
-        }
-
-        auto commitChain = [&](std::vector<Change>& nodes) -> uint64_t
-        {
-            uint64_t cursor{ splitBaseNodeId };
-            for (Change& ch : nodes) cursor = appendNodeWithEdge(cursor, std::move(ch), cursor);
-            return cursor;
-        };
-
-        const uint64_t headA{ commitChain(nodesA) };
-        const uint64_t headB{ commitChain(nodesB) };
-        sub->m_redoStack.clear();
-        sub->m_currentNodeId = headB;
-
-        return SplitBranchesResult{ headA, headB, std::move(textA), std::move(textB) };
-    }
-
-    MergeResult HistoryGraph::mergeBranches(
-        const std::string& fileKey,
-        const uint64_t branchAHead,
-        const uint64_t branchBHead,
-        const std::string_view currentBufferText)
-    {
-        if (branchAHead == branchBHead ||
-            !nodeBelongsToFile(branchAHead, fileKey) ||
-            !nodeBelongsToFile(branchBHead, fileKey))
-        {
-            return MergeResult{ MergeStatus::InvalidBranch, std::nullopt, std::nullopt };
-        }
-        syncExternalChanges(fileKey, currentBufferText);
-
-        auto* sub{ subtreeFor(fileKey) };
-        const auto lca{ sub ? lowestCommonAncestor(branchAHead, branchBHead) : std::nullopt };
-        if (!lca.has_value()) return MergeResult{ MergeStatus::InvalidBranch, std::nullopt, std::nullopt };
-
-        std::vector<Change> deltasA{ collectPathChanges(*lca, branchAHead) };
-        std::vector<Change> deltasB{ collectPathChanges(*lca, branchBHead) };
-
-        constexpr int64_t kMaxU32{ static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) };
-        for (Change& b : deltasB)
-        {
-            for (Change& a : deltasA)
-            {
-                if (deltasConflict(a, b))
-                {
-                    return MergeResult{ MergeStatus::ConflictDetected, std::nullopt, std::nullopt };
-                }
-
-                const int64_t aDelta{ static_cast<int64_t>(a.m_replacement.size()) - static_cast<int64_t>(a.m_erasedCount) };
-                const int64_t bDelta{ static_cast<int64_t>(b.m_replacement.size()) - static_cast<int64_t>(b.m_erasedCount) };
-                const int64_t nextB{ static_cast<int64_t>(b.m_begin) + ((a.m_begin < b.m_begin) ? aDelta : 0LL) };
-                const int64_t nextA{ static_cast<int64_t>(a.m_begin) + ((a.m_begin < b.m_begin) ? 0LL : bDelta) };
-                if (nextB < 0LL || nextA < 0LL || nextB > kMaxU32 || nextA > kMaxU32)
-                {
-                    return MergeResult{ MergeStatus::ConflictDetected, std::nullopt, std::nullopt };
-                }
-
-                b.m_begin = static_cast<uint32_t>(nextB);
-                a.m_begin = static_cast<uint32_t>(nextA);
-            }
-        }
-
-        auto mergedText{ materializeNode(branchAHead) };
-        if (!mergedText.has_value()) return MergeResult{ MergeStatus::InvalidBranch, std::nullopt, std::nullopt };
-
-        const std::string branchAText{ *mergedText };
-        for (const Change& b : deltasB)
-        {
-            if (!applyDelta(*mergedText, b))
-            {
-                return MergeResult{ MergeStatus::ConflictDetected, std::nullopt, std::nullopt };
-            }
-        }
-
-        Change mergeNode{ computeDiffChange(branchAText, *mergedText, HistoryAction::Merge, false) };
-        const uint64_t mergedId{ appendNodeWithEdge(branchAHead, std::move(mergeNode), branchAHead) };
-        m_edges.push_back(HistoryEdge{ branchBHead, mergedId });
-        sub->m_redoStack.clear();
-        sub->m_currentNodeId = mergedId;
-
-        return MergeResult{ MergeStatus::Merged, mergedId, std::move(*mergedText) };
     }
 
     std::optional<uint64_t> HistoryGraph::parentOf(const uint64_t nodeId) const noexcept
@@ -1079,209 +634,248 @@ namespace rogue
         return (i > 0ULL) ? std::optional<uint64_t>{ lineA[i - 1ULL] } : std::nullopt;
     }
 
-    std::string HistoryGraph::serializeHistoryLog() const
+    std::filesystem::path HistoryGraph::resolveFileHistoryPath(
+        const std::filesystem::path& workspaceRoot,
+        const std::string_view fileKey)
     {
-        std::string out{};
-        out.reserve(64ULL + m_nodes.size() * kPerNodeOverheadBytes);
+        if (workspaceRoot.empty() || fileKey.empty()) return {};
+        const StateHash keyHash{ computeStateHash(fileKey) };
+        const std::string fileName{ formatStateHashHex(keyHash, 16ULL) + ".hist" };
+        return workspaceRoot / ".spectre" / "history" / fileName;
+    }
 
-        out.append(kBinaryMagic);
-        writeBytes(out, m_baseCommitId);
+    std::string HistoryGraph::serializeFileHistory(const std::string& fileKey) const
+    {
+        const auto* sub{ subtreeFor(fileKey) };
+        if (!sub) return {};
 
-        std::vector<std::string> sortedFiles{};
-        sortedFiles.reserve(m_files.size());
-        for (const auto& [fileKey, _] : m_files)
-        {
-            if (!fileKey.contains("[Help - Keybindings]")) sortedFiles.push_back(fileKey);
-        }
-        std::sort(sortedFiles.begin(), sortedFiles.end());
-
-        writeLE<uint32_t>(out, static_cast<uint32_t>(sortedFiles.size()));
+        // Collect all nodes belonging to this file and remap them to compact local IDs [0..N]
+        std::unordered_map<uint64_t, uint32_t> localIds{};
+        localIds.emplace(sub->m_rootNodeId, 0U);
 
         std::vector<uint64_t> opIds{};
-        for (const std::string& fileKey : sortedFiles)
+        for (size_t id{ 1ULL }; id < m_nodes.size(); ++id)
         {
-            const FileSubtreeState& sub{ m_files.at(fileKey) };
-            writeBytes(out, fileKey);
-            writeLE<uint64_t>(out, sub.m_rootNodeId);
-            writeLE<uint64_t>(out, sub.m_currentNodeId);
-            writeHash(out, sub.m_baseHash);
-
-            opIds.clear();
-            for (size_t id{ 1ULL }; id < m_nodes.size(); ++id)
+            const uint64_t nodeId{ static_cast<uint64_t>(id) };
+            if (nodeId != sub->m_rootNodeId && nodeBelongsToFile(nodeId, fileKey))
             {
-                const uint64_t nodeId{ static_cast<uint64_t>(id) };
-                if (nodeId != sub.m_rootNodeId && nodeBelongsToFile(nodeId, fileKey)) opIds.push_back(nodeId);
+                localIds.emplace(nodeId, static_cast<uint32_t>(opIds.size() + 1ULL));
+                opIds.push_back(nodeId);
             }
+        }
 
-            writeLE<uint32_t>(out, static_cast<uint32_t>(opIds.size()));
-            for (const uint64_t id : opIds)
-            {
-                const Change& ch{ m_nodes[id] };
-                const std::vector<uint64_t> parents{ parentsOf(id) };
-                const uint64_t undoP{ (id < m_undoParent.size()) ? m_undoParent[id] : kNoHistoryNode };
-                const uint64_t pref{
-                    (id < m_preferredChild.size()) ? m_preferredChild[id].value_or(kNoHistoryNode) : kNoHistoryNode
-                };
+        const auto curIt{ localIds.find(sub->m_currentNodeId) };
+        if (curIt == localIds.end()) return {};
 
-                writeLE<uint64_t>(out, id);
-                writeLE<uint32_t>(out, static_cast<uint32_t>(parents.size()));
-                for (const uint64_t pId : parents) writeLE<uint64_t>(out, pId);
-                writeLE<uint64_t>(out, undoP);
-                writeLE<uint64_t>(out, pref);
-                writeLE<uint32_t>(out, ch.m_begin);
-                writeLE<uint32_t>(out, ch.m_erasedCount);
-                writeLE<uint8_t>(out, static_cast<uint8_t>(ch.m_action));
-                writeLE<uint8_t>(out, ch.m_isExternal ? 1U : 0U);
-                writeBytes(out, ch.m_replacement);
-            }
+        std::string out{};
+        out.reserve(64ULL + opIds.size() * kPerNodeOverheadBytes);
+
+        out.append(kBinaryMagic);
+        writeHash(out, sub->m_currentHash);
+        writeLE<uint32_t>(out, curIt->second);
+        writeLE<uint32_t>(out, static_cast<uint32_t>(opIds.size()));
+
+        for (const uint64_t id : opIds)
+        {
+            const Change& ch{ m_nodes[id] };
+            const uint32_t parentLocal{ localIds.at(m_primaryParent[id]) };
+            const uint32_t undoLocal{
+                (id < m_undoParent.size() && localIds.contains(m_undoParent[id]))
+                    ? localIds.at(m_undoParent[id])
+                    : UINT32_MAX
+            };
+            const uint32_t prefLocal{
+                (id < m_preferredChild.size() && m_preferredChild[id].has_value() && localIds.contains(*m_preferredChild[id]))
+                    ? localIds.at(*m_preferredChild[id])
+                    : UINT32_MAX
+            };
+
+            writeLE<uint32_t>(out, parentLocal);
+            writeLE<uint32_t>(out, undoLocal);
+            writeLE<uint32_t>(out, prefLocal);
+            writeLE<uint32_t>(out, ch.m_begin);
+            writeLE<uint32_t>(out, ch.m_erasedCount);
+            writeLE<uint8_t>(out, static_cast<uint8_t>(ch.m_action));
+            writeBytes(out, ch.m_beforeText);
+            writeBytes(out, ch.m_replacement);
         }
 
         return out;
     }
 
-    bool HistoryGraph::deserializeHistoryLog(const std::string_view payload)
+    bool HistoryGraph::deserializeFileHistory(
+        const std::string& fileKey,
+        const std::string_view payload,
+        const std::string_view currentBufferText)
     {
-        if (!payload.starts_with(kBinaryMagic)) return false;
-
-        struct ParsedOp
+        if (!payload.starts_with(kBinaryMagic))
         {
-            uint64_t m_id{ 0ULL };
-            std::vector<uint64_t> m_parents{};
-            uint64_t m_undoParent{ kNoHistoryNode };
-            std::optional<uint64_t> m_prefChild{ std::nullopt };
-            Change m_change{};
-        };
-
-        struct ParsedFileBlock
-        {
-            std::string m_fileKey{};
-            FileSubtreeState m_state{};
-            std::vector<ParsedOp> m_ops{};
-        };
-
-        BinaryReader reader{ payload, kBinaryMagic.size() };
-        std::string commitId{};
-        uint32_t fileCount{ 0U };
-        if (!reader.readBytes(commitId) || !reader.readLE<uint32_t>(fileCount) || fileCount > kMaxSerializedCount)
-        {
+            discardFileHistory(fileKey, currentBufferText);
             return false;
         }
 
-        std::vector<ParsedFileBlock> blocks{};
-        blocks.reserve(std::min<size_t>(fileCount, 4096ULL));
-        uint64_t maxNodeId{ 0ULL };
+        BinaryReader reader{ payload, kBinaryMagic.size() };
+        StateHash savedHash{};
+        uint32_t currentLocal{ 0U };
+        uint32_t opCount{ 0U };
 
-        auto readNonRootNodeId = [&](uint64_t& outId) noexcept -> bool
+        if (!reader.readHash(savedHash) ||
+            !reader.readLE<uint32_t>(currentLocal) ||
+            !reader.readLE<uint32_t>(opCount) ||
+            opCount > kMaxSerializedCount ||
+            currentLocal > opCount)
         {
-            if (!reader.readLE<uint64_t>(outId) || outId == kGlobalCommitRootId) return false;
-            maxNodeId = std::max(maxNodeId, outId);
-            return true;
+            discardFileHistory(fileKey, currentBufferText);
+            return false;
+        }
+
+        // Discard entire history if file changed externally
+        const StateHash liveHash{ computeStateHash(currentBufferText) };
+        if (savedHash != liveHash)
+        {
+            discardFileHistory(fileKey, currentBufferText);
+            return false;
+        }
+
+        struct ParsedOp
+        {
+            uint32_t m_parent{ 0U };
+            uint32_t m_undoParent{ UINT32_MAX };
+            uint32_t m_prefChild{ UINT32_MAX };
+            Change m_change{};
         };
 
-        for (uint32_t f{ 0U }; f < fileCount; ++f)
+        std::vector<ParsedOp> ops(opCount);
+        for (uint32_t i{ 0U }; i < opCount; ++i)
         {
-            ParsedFileBlock blk{};
-            uint32_t opCount{ 0U };
-            const bool headerOk{
-                reader.readBytes(blk.m_fileKey) && !blk.m_fileKey.empty() &&
-                readNonRootNodeId(blk.m_state.m_rootNodeId) &&
-                readNonRootNodeId(blk.m_state.m_currentNodeId) &&
-                reader.readHash(blk.m_state.m_baseHash) &&
-                reader.readLE<uint32_t>(opCount) && opCount <= kMaxSerializedCount
+            ParsedOp& op{ ops[i] };
+            uint8_t actionRaw{ 0U };
+            const bool ok{
+                reader.readLE<uint32_t>(op.m_parent) && op.m_parent <= i &&
+                reader.readLE<uint32_t>(op.m_undoParent) &&
+                reader.readLE<uint32_t>(op.m_prefChild) &&
+                reader.readLE<uint32_t>(op.m_change.m_begin) &&
+                reader.readLE<uint32_t>(op.m_change.m_erasedCount) &&
+                reader.readLE<uint8_t>(actionRaw) &&
+                reader.readBytes(op.m_change.m_beforeText) &&
+                reader.readBytes(op.m_change.m_replacement)
             };
-            if (!headerOk) return false;
-
-            blk.m_ops.reserve(std::min<size_t>(opCount, 4096ULL));
-            for (uint32_t i{ 0U }; i < opCount; ++i)
+            if (!ok)
             {
-                ParsedOp op{};
-                uint32_t parentCount{ 0U };
-                if (!readNonRootNodeId(op.m_id) ||
-                    op.m_id == blk.m_state.m_rootNodeId ||
-                    !reader.readLE<uint32_t>(parentCount) ||
-                    parentCount == 0U || parentCount > 1024U)
-                {
-                    return false;
-                }
-
-                op.m_parents.resize(parentCount);
-                for (uint64_t& pId : op.m_parents)
-                {
-                    if (!readNonRootNodeId(pId)) return false;
-                }
-
-                uint64_t prefRaw{ kNoHistoryNode };
-                uint8_t actionRaw{ 0U };
-                uint8_t extRaw{ 0U };
-                const bool payloadOk{
-                    reader.readLE<uint64_t>(op.m_undoParent) &&
-                    reader.readLE<uint64_t>(prefRaw) &&
-                    reader.readLE<uint32_t>(op.m_change.m_begin) &&
-                    reader.readLE<uint32_t>(op.m_change.m_erasedCount) &&
-                    reader.readLE<uint8_t>(actionRaw) &&
-                    reader.readLE<uint8_t>(extRaw) && extRaw <= 1U &&
-                    reader.readBytes(op.m_change.m_replacement)
-                };
-                if (!payloadOk) return false;
-
-                if (prefRaw != kNoHistoryNode) op.m_prefChild = prefRaw;
-                op.m_change.m_action = static_cast<HistoryAction>(actionRaw);
-                op.m_change.m_isExternal = (extRaw == 1U);
-                blk.m_ops.push_back(std::move(op));
+                discardFileHistory(fileKey, currentBufferText);
+                return false;
             }
-
-            blocks.push_back(std::move(blk));
+            op.m_change.m_action = static_cast<HistoryAction>(actionRaw);
         }
 
-        if (!reader.eof() || maxNodeId > kMaxSerializedCount) return false;
-
-        HistoryGraph rebuilt{ std::move(commitId), m_baseResolver };
-        const size_t totalNodes{ static_cast<size_t>(maxNodeId) + 1ULL };
-        rebuilt.m_nodes.resize(totalNodes);
-        rebuilt.m_primaryParent.assign(totalNodes, kNoHistoryNode);
-        rebuilt.m_preferredChild.assign(totalNodes, std::nullopt);
-        rebuilt.m_undoParent.assign(totalNodes, kNoHistoryNode);
-
-        std::vector<bool> populated(totalNodes, false);
-        populated[0] = true;
-
-        auto claimSlot = [&](const uint64_t id) noexcept -> bool
+        if (!reader.eof())
         {
-            if (id >= totalNodes || populated[id]) return false;
-            populated[id] = true;
-            return true;
-        };
-
-        for (ParsedFileBlock& blk : blocks)
-        {
-            const uint64_t rId{ blk.m_state.m_rootNodeId };
-            if (!claimSlot(rId)) return false;
-
-            rebuilt.m_nodes[rId] = Change{};
-            rebuilt.m_primaryParent[rId] = kGlobalCommitRootId;
-            rebuilt.m_edges.push_back(HistoryEdge{ kGlobalCommitRootId, rId });
-            rebuilt.m_fileRootToKey[rId] = blk.m_fileKey;
-
-            for (ParsedOp& op : blk.m_ops)
-            {
-                if (!claimSlot(op.m_id)) return false;
-
-                rebuilt.m_nodes[op.m_id] = std::move(op.m_change);
-                rebuilt.m_primaryParent[op.m_id] = op.m_parents[0];
-                rebuilt.m_preferredChild[op.m_id] = op.m_prefChild;
-                rebuilt.m_undoParent[op.m_id] = op.m_undoParent;
-                for (const uint64_t pId : op.m_parents)
-                {
-                    if (pId >= totalNodes) return false;
-                    rebuilt.m_edges.push_back(HistoryEdge{ pId, op.m_id });
-                }
-            }
-
-            if (blk.m_state.m_currentNodeId >= totalNodes || !populated[blk.m_state.m_currentNodeId]) return false;
-            rebuilt.m_files[blk.m_fileKey] = std::move(blk.m_state);
+            discardFileHistory(fileKey, currentBufferText);
+            return false;
         }
 
-        *this = std::move(rebuilt);
+        ensureGlobalRoot();
+        const uint64_t newRootId{ appendNodeWithEdge(kGlobalCommitRootId, Change{}, kNoHistoryNode) };
+        m_fileRootToKey[newRootId] = fileKey;
+
+        std::vector<uint64_t> localToGlobal(static_cast<size_t>(opCount) + 1ULL, kNoHistoryNode);
+        localToGlobal[0] = newRootId;
+
+        for (uint32_t i{ 0U }; i < opCount; ++i)
+        {
+            const uint64_t parentGlobal{ localToGlobal[ops[i].m_parent] };
+            const uint64_t undoGlobal{
+                (ops[i].m_undoParent <= i) ? localToGlobal[ops[i].m_undoParent] : parentGlobal
+            };
+            localToGlobal[i + 1U] = appendNodeWithEdge(parentGlobal, std::move(ops[i].m_change), undoGlobal, false);
+        }
+
+        for (uint32_t i{ 0U }; i < opCount; ++i)
+        {
+            if (ops[i].m_prefChild <= opCount)
+            {
+                m_preferredChild[localToGlobal[i + 1U]] = localToGlobal[ops[i].m_prefChild];
+            }
+        }
+
+        FileSubtreeState& sub{ m_files[fileKey] };
+        sub.m_rootNodeId = newRootId;
+        sub.m_currentNodeId = localToGlobal[currentLocal];
+        sub.m_currentHash = liveHash;
+        sub.m_changeCount = opCount;
+        sub.m_redoStack.clear();
+        m_activeFile = fileKey;
+
+        if (sub.m_changeCount > kMaxChangesPerFile)
+        {
+            pruneFileHistory(fileKey);
+        }
         return true;
+    }
+
+    bool HistoryGraph::saveFileHistory(
+        const std::filesystem::path& workspaceRoot,
+        const std::string& fileKey) const
+    {
+        if (fileKey.empty() || fileKey.contains("[Help - Keybindings]")) return false;
+
+        const std::filesystem::path targetPath{ resolveFileHistoryPath(workspaceRoot, fileKey) };
+        if (targetPath.empty()) return false;
+
+        const std::string payload{ serializeFileHistory(fileKey) };
+        if (payload.empty()) return false;
+
+        std::error_code ec{};
+        std::filesystem::create_directories(targetPath.parent_path(), ec);
+        if (ec) return false;
+
+        std::ofstream out{ targetPath, std::ios::binary | std::ios::trunc };
+        if (!out.is_open()) return false;
+
+        out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        return out.good();
+    }
+
+    bool HistoryGraph::loadFileHistory(
+        const std::filesystem::path& workspaceRoot,
+        const std::string& fileKey,
+        const std::string_view currentBufferText)
+    {
+        const std::filesystem::path targetPath{ resolveFileHistoryPath(workspaceRoot, fileKey) };
+        if (targetPath.empty())
+        {
+            discardFileHistory(fileKey, currentBufferText);
+            return false;
+        }
+
+        std::error_code ec{};
+        if (!std::filesystem::is_regular_file(targetPath, ec) || ec)
+        {
+            discardFileHistory(fileKey, currentBufferText);
+            return false;
+        }
+
+        const uint64_t size{ std::filesystem::file_size(targetPath, ec) };
+        if (ec)
+        {
+            discardFileHistory(fileKey, currentBufferText);
+            return false;
+        }
+
+        std::ifstream in{ targetPath, std::ios::binary };
+        if (!in.is_open())
+        {
+            discardFileHistory(fileKey, currentBufferText);
+            return false;
+        }
+
+        std::string payload(static_cast<size_t>(size), '\0');
+        if (size > 0ULL)
+        {
+            in.read(payload.data(), static_cast<std::streamsize>(size));
+            payload.resize(static_cast<size_t>(in.gcount()));
+        }
+
+        return deserializeFileHistory(fileKey, payload, currentBufferText);
     }
 }

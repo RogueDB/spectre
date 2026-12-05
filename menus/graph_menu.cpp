@@ -19,7 +19,7 @@ namespace rogue
         {
             return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
         }
-        
+
         [[nodiscard]] bool startsWithCaseInsensitive(const std::string_view text, const std::string_view prefix) noexcept
         {
             if (prefix.size() > text.size()) return false;
@@ -71,14 +71,9 @@ namespace rogue
             const bool isRoot,
             const size_t parentCount)
         {
-            if (isRoot) return "[" + fileKey + " (jj base)]";
+            if (isRoot) return "[" + fileKey + " (root)]";
 
             std::string out{};
-            if (ch.m_isExternal)
-            {
-                out += "[ext] ";
-            }
-
             if (parentCount > 1ULL || ch.m_action == HistoryAction::Merge)
             {
                 out += "merge ";
@@ -231,7 +226,6 @@ namespace rogue
             const size_t maxConn{ *maxIt };
             const bool hasHoriz{ minConn < maxConn };
 
-            // Linear edges stay single-line; only emit a second connector row on forks/merges
             if (!hasHoriz) return {};
 
             const size_t numCols{ std::max(lanesOnRow.size(), lanes.size()) };
@@ -418,42 +412,10 @@ namespace rogue
             return ordered;
         }
 
-        [[nodiscard]] std::string extractContextWindow(
-            const std::string_view text,
-            const size_t offset,
-            const size_t radiusLines)
-        {
-            if (text.empty()) return "(empty)";
-            const size_t clamped{ std::min(offset, text.size()) };
-
-            size_t start{ clamped };
-            size_t upCount{ 0ULL };
-            while (start > 0ULL)
-            {
-                if (text[start - 1ULL] == '\n')
-                {
-                    if (upCount == radiusLines) break;
-                    ++upCount;
-                }
-                --start;
-            }
-
-            size_t end{ clamped };
-            size_t downCount{ 0ULL };
-            while (end < text.size())
-            {
-                if (text[end] == '\n')
-                {
-                    if (downCount == radiusLines) break;
-                    ++downCount;
-                }
-                ++end;
-            }
-            return std::string{ text.substr(start, end - start) };
-        }
-
         [[nodiscard]] std::string formatDiffPrefixedBlock(const char prefix, const std::string_view text)
         {
+            if (text.empty()) return "(none)\n";
+
             std::string out{};
             out.reserve(text.size() + 4ULL);
             out.push_back(prefix);
@@ -517,9 +479,7 @@ namespace rogue
         }
 
         model.m_backend = GraphBackend::LocalHistory;
-        model.m_title = graph.m_baseCommitId.empty()
-            ? "History Tree"
-            : ("History @ " + graph.m_baseCommitId.substr(0ULL, std::min<size_t>(10ULL, graph.m_baseCommitId.size())));
+        model.m_title = "History Tree";
         model.m_rows.clear();
 
         const std::string_view query{ model.m_fileFilterQuery };
@@ -530,7 +490,7 @@ namespace rogue
         {
             for (const auto& [_, sub] : graph.m_files)
             {
-                const std::string rootRev{ formatStateHashHex(sub.m_baseHash, 8ULL) };
+                const std::string rootRev{ formatStateHashHex(sub.m_currentHash, 8ULL) };
                 if (const uint32_t s{ scoreRevisionId(rootRev, query) }; s > 0U)
                 {
                     bestRevScoreByRoot[sub.m_rootNodeId] = std::max(bestRevScoreByRoot[sub.m_rootNodeId], s);
@@ -552,7 +512,6 @@ namespace rogue
             }
         }
 
-        // Rank file subtrees by filename match or change-ID match, keeping activeFileKey first on ties
         struct RankedFile
         {
             std::string m_key{};
@@ -600,7 +559,7 @@ namespace rogue
                 const bool isCurrent{ id == sub->m_currentNodeId };
                 const bool isRoot{ id == sub->m_rootNodeId };
                 const std::string revisionId{
-                    isRoot ? formatStateHashHex(sub->m_baseHash, 8ULL) : ("#" + std::to_string(id))
+                    isRoot ? formatStateHashHex(sub->m_currentHash, 8ULL) : ("#" + std::to_string(id))
                 };
 
                 if (rf.m_filterNodesByRev)
@@ -841,12 +800,11 @@ namespace rogue
             return std::nullopt;
         }
 
-        const std::optional<uint64_t> externalId{ graph.syncExternalChanges(fileKey, currentBufferText) };
-
-        const FileSubtreeState* sub{ graph.subtreeFor(fileKey) };
-        if (!sub)
+        const DriftStatus drift{ graph.verifyOrDiscardExternalChanges(fileKey, currentBufferText) };
+        if (drift == DriftStatus::ExternalChangeDiscarded)
         {
-            model.m_statusMessage = "Unknown file subtree.";
+            model.m_statusMessage = "External file change detected: history discarded.";
+            populateFromHistoryGraph(model, graph, fileKey);
             return std::nullopt;
         }
 
@@ -859,97 +817,14 @@ namespace rogue
                 updatedText = graph.checkoutNode(fileKey, req.m_cursorNodeId, currentBufferText);
                 model.m_statusMessage = updatedText.has_value()
                     ? ("Rewound " + fileKey + " to #" + std::to_string(req.m_cursorNodeId))
-                    : "Rewind failed: base hash or lineage invalid.";
+                    : "Rewind failed: lineage invalid.";
                 break;
             }
             case GraphOp::Replay:
-            {
-                const uint64_t targetParent{ req.m_anchorA.value_or(sub->m_currentNodeId) };
-                std::vector<uint64_t> toReplay{ req.m_selectedNodeIds };
-                if (toReplay.empty()) toReplay.push_back(req.m_cursorNodeId);
-
-                const auto res{ graph.replayOnto(fileKey, targetParent, toReplay, currentBufferText) };
-                if (res.has_value())
-                {
-                    updatedText = res->m_text;
-                    model.m_statusMessage = "Replayed " + std::to_string(toReplay.size()) +
-                                            " change(s) onto #" + std::to_string(targetParent);
-                }
-                else
-                {
-                    model.m_statusMessage = "Replay failed: delta out of bounds or invalid source.";
-                }
-                break;
-            }
             case GraphOp::Merge:
-            {
-                const uint64_t branchA{ req.m_anchorA.value_or(sub->m_currentNodeId) };
-                const uint64_t branchB{ req.m_anchorB.value_or(req.m_cursorNodeId) };
-
-                const MergeResult res{ graph.mergeBranches(fileKey, branchA, branchB, currentBufferText) };
-                if (res.m_status == MergeStatus::Merged && res.m_mergedText.has_value())
-                {
-                    updatedText = res.m_mergedText;
-                    model.m_statusMessage = "Merged #" + std::to_string(branchA) +
-                                            " + #" + std::to_string(branchB) +
-                                            " -> #" + std::to_string(*res.m_mergedNodeId);
-                }
-                else if (res.m_status == MergeStatus::ConflictDetected)
-                {
-                    model.m_statusMessage = "Merge blocked: overlapping edit conflict detected.";
-                }
-                else
-                {
-                    model.m_statusMessage = "Merge failed: select two distinct branches in the same file.";
-                }
-                break;
-            }
             case GraphOp::Split:
-            {
-                const uint64_t sourceId{ req.m_anchorA.value_or(sub->m_rootNodeId) };
-                const uint64_t targetId{ req.m_anchorB.value_or(req.m_cursorNodeId) };
-
-                const auto lineage{ graph.lineageToNode(targetId) };
-                const auto srcIt{ std::find(lineage.begin(), lineage.end(), sourceId) };
-                if (srcIt == lineage.end() || std::next(srcIt) == lineage.end())
-                {
-                    model.m_statusMessage = "Split requires Anchor A to be an ancestor of Anchor B/cursor.";
-                    break;
-                }
-
-                std::unordered_set<uint64_t> selectedSet(req.m_selectedNodeIds.begin(), req.m_selectedNodeIds.end());
-                std::vector<size_t> branchAIdx{};
-                std::vector<size_t> branchBIdx{};
-                size_t poolIndex{ 0ULL };
-
-                for (auto it{ std::next(srcIt) }; it != lineage.end(); ++it, ++poolIndex)
-                {
-                    if (selectedSet.contains(*it)) branchAIdx.push_back(poolIndex);
-                    else branchBIdx.push_back(poolIndex);
-                }
-
-                if (branchAIdx.empty())
-                {
-                    model.m_statusMessage = "Mark changes for Branch A with 'x' before splitting.";
-                    break;
-                }
-
-                const auto sortAsc = [](const Change& lhs, const Change& rhs) { return lhs.m_begin < rhs.m_begin; };
-                const auto res{ graph.splitBetweenBranches(
-                    fileKey, sourceId, sourceId, targetId, branchAIdx, branchBIdx, sortAsc, currentBufferText) };
-
-                if (res.has_value())
-                {
-                    updatedText = res->m_branchBText;
-                    model.m_statusMessage = "Split into Branch A (#" + std::to_string(res->m_branchAHead) +
-                                            ") and Branch B (#" + std::to_string(res->m_branchBHead) + ")";
-                }
-                else
-                {
-                    model.m_statusMessage = "Split failed: selected changes cannot apply cleanly from base.";
-                }
+                model.m_statusMessage = "Operation not supported in per-file history mode.";
                 break;
-            }
             default:
                 break;
         }
@@ -961,10 +836,6 @@ namespace rogue
             for (GraphRow& row : model.m_rows) row.m_selected = false;
             populateFromHistoryGraph(model, graph, fileKey);
         }
-        else if (externalId.has_value())
-        {
-            populateFromHistoryGraph(model, graph, fileKey);
-        }
         return updatedText;
     }
 
@@ -973,32 +844,26 @@ namespace rogue
         const GraphRow* row{ model.cursorRow() };
         if (!row) return "(no history entry matches filter)";
 
-        const auto materialized{ graph.materializeNode(row->m_nodeId) };
-        if (!materialized.has_value()) return "(unable to materialize node from jj base commit)";
-
-        if (!model.m_showDiffPreview || row->m_isRoot || row->m_parents.empty())
+        if (row->m_nodeId >= graph.m_nodes.size())
         {
-            return *materialized;
+            return "(invalid history node)";
         }
 
-        const auto parentText{ graph.materializeNode(row->m_parents.front()) };
-        if (!parentText.has_value()) return *materialized;
+        if (row->m_isRoot)
+        {
+            return "File: " + row->m_fileKey + " (initial state)\n";
+        }
 
         const Change& ch{ graph.m_nodes[row->m_nodeId] };
-        const size_t begin{ std::min<size_t>(ch.m_begin, parentText->size()) };
-        const size_t delLen{ std::min<size_t>(ch.m_erasedCount, parentText->size() - begin) };
 
         std::string preview{};
         preview += "File: " + row->m_fileKey + " | Node #" + std::to_string(row->m_nodeId) +
-                   " [" + row->m_revisionId + "]" + (ch.m_isExternal ? " [EXTERNAL]\n" : "\n");
+                   " [" + row->m_revisionId + "]\n";
         preview += "Offset: " + std::to_string(ch.m_begin) +
                    " (-" + std::to_string(ch.m_erasedCount) +
                    "/+" + std::to_string(ch.m_replacement.size()) + ")\n";
-        preview += "=== Removed ===\n" +
-                   formatDiffPrefixedBlock('-', std::string_view{ *parentText }.substr(begin, delLen));
-        preview += "=== Added ===\n" +
-                   formatDiffPrefixedBlock('+', ch.m_replacement);
-        preview += "=== Context (After) ===\n" + extractContextWindow(*materialized, begin, 3ULL) + "\n";
+        preview += "=== Removed ===\n" + formatDiffPrefixedBlock('-', ch.m_beforeText);
+        preview += "=== Added ===\n" + formatDiffPrefixedBlock('+', ch.m_replacement);
         return preview;
     }
 }

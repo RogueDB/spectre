@@ -74,13 +74,12 @@ namespace
 
 TEST(WorkspaceTest, ConstructorsDirectorySyncAndConstAccessors)
 {
-    // Empty working directory normalizes to "."; failed jj lookup keeps empty base commit
+    // Empty working directory normalizes to "."
     rogue::Workspace wsEmpty{ "", makeNoopJjRunner() };
     const rogue::Workspace& cws{ wsEmpty };
 
     EXPECT_EQ(wsEmpty.activeDirectory(), ".");
     EXPECT_EQ(wsEmpty.m_jjClient.workingDirectory(), std::filesystem::path{ "." });
-    EXPECT_TRUE(wsEmpty.m_history.m_baseCommitId.empty());
     ASSERT_NE(wsEmpty.m_root, nullptr);
     EXPECT_TRUE(wsEmpty.m_root->isLeaf());
     EXPECT_EQ(&cws.getActiveWindow().getDocument(), &cws.getDefaultBuffer());
@@ -96,27 +95,6 @@ TEST(WorkspaceTest, ConstructorsDirectorySyncAndConstAccessors)
     wsEmpty.setActiveDirectory("");
     EXPECT_EQ(wsEmpty.activeDirectory(), ".");
     EXPECT_EQ(wsEmpty.m_jjClient.workingDirectory(), std::filesystem::path{ "." });
-
-    // Constructor with working jj repo initializes HistoryGraph base commit & lazy base resolver
-    auto mockJj = [](const std::filesystem::path&, const std::vector<std::string>& args) -> rogue::JjCommandOutput
-    {
-        size_t idx{ 0ULL };
-        if (!args.empty() && args[0] == "--ignore-working-copy") ++idx;
-        if (idx >= args.size()) return rogue::JjCommandOutput{ 1, {} };
-
-        if (args[idx] == "log") return rogue::JjCommandOutput{ 0, "commit_base_999\n" };
-        if (args.size() >= (idx + 5ULL) && args[idx] == "file" && args[idx + 1ULL] == "show")
-        {
-            return rogue::JjCommandOutput{ 0, "from_jj_base\n" };
-        }
-        return rogue::JjCommandOutput{ 1, {} };
-    };
-
-    rogue::Workspace wsRepo{ "/repo", mockJj };
-    EXPECT_EQ(wsRepo.m_history.m_baseCommitId, "commit_base_999");
-    EXPECT_EQ(wsRepo.m_history.resolveBaseText("tracked.cpp"), std::optional<std::string>{ "from_jj_base\n" });
-    // Virtual buffers never query jj
-    EXPECT_EQ(wsRepo.m_history.resolveBaseText("[Help - Keybindings]"), std::optional<std::string>{ "" });
 }
 
 // -----------------------------------------------------------------------------
@@ -206,7 +184,7 @@ TEST(WorkspaceTest, BufferLifecycleFindCloseAndAutoSaveOnClose)
     EXPECT_FALSE(ws.closeBuffer(&unowned));
     EXPECT_FALSE(std::filesystem::exists(tmp.m_dir / "should_not_exist.txt"));
 
-    // Pending edit on closing buffer is committed and auto-saved; fallback viewport is restored
+    // Pending edit on closing buffer is committed, auto-saved, and persisted under .spectre/history/
     unnamed.m_data.insert("fallback_content");
     unnamed.m_savedCursorOffset = 5ULL;
     unnamed.m_savedScrollOffset = 2U;
@@ -216,9 +194,12 @@ TEST(WorkspaceTest, BufferLifecycleFindCloseAndAutoSaveOnClose)
     fileBuf.m_data.insert("edited ");
     fileBuf.markModified();
 
+    const std::string fileKey{ ws.historyKeyFor(fileBuf) };
     EXPECT_TRUE(ws.closeBuffer(&fileBuf));
     EXPECT_FALSE(ws.m_pendingEdit.m_active);
     EXPECT_EQ(readDiskFile(diskPath), "edited initial\n");
+    EXPECT_TRUE(std::filesystem::is_regular_file(
+        rogue::HistoryGraph::resolveFileHistoryPath(tmp.m_dir, fileKey)));
     EXPECT_EQ(&ws.getActiveWindow().getDocument(), &unnamed);
     EXPECT_EQ(ws.getActiveWindow().m_cursorIndex, 5ULL);
     EXPECT_EQ(ws.getActiveWindow().m_scrollOffset, 2U);
@@ -377,16 +358,14 @@ TEST(WorkspaceTest, HistoryKeyEditCaptureCommitAndUndoRedoBranches)
     EXPECT_EQ(buf.m_data.toString(), "hello world\n");
     EXPECT_EQ(readDiskFile(filePath), "hello world\n");
 
-    // External disk mutation blocks new commits, but undo/redo still work
-    writeDiskFile(filePath, "externally tampered\n");
-    std::filesystem::last_write_time(
-        filePath,
-        std::filesystem::last_write_time(filePath) + std::chrono::seconds(2));
+    // Unchanged commitBufferChange returns nullopt; external drift discards history cleanly
     EXPECT_FALSE(ws.commitBufferChange(buf, "hello world\n", { 'x' }).has_value());
-    EXPECT_TRUE(ws.undoActiveBuffer());
-    EXPECT_EQ(buf.m_data.toString(), "hello\n");
-    EXPECT_TRUE(ws.redoActiveBuffer());
-    EXPECT_EQ(buf.m_data.toString(), "hello world\n");}
+    writeDiskFile(filePath, "externally tampered\n");
+    EXPECT_EQ(
+        ws.m_history.verifyOrDiscardExternalChanges(ws.historyKeyFor(buf), buf.m_data.toString(), filePath),
+        rogue::DriftStatus::ExternalChangeDiscarded);
+    EXPECT_FALSE(ws.undoActiveBuffer());
+}
 
 // -----------------------------------------------------------------------------
 // 5. Auto-Save & Jujutsu Integration (jjNew / jjUndo)
@@ -426,7 +405,7 @@ TEST(WorkspaceTest, AutoSaveHandlesVirtualUnmodifiedInvalidAndValidFiles)
     EXPECT_FALSE(fileBuf.m_modified);
     EXPECT_EQ(readDiskFile(validPath), "");
 
-    // autoSaveAllBuffers saves modified real files and updates disk anchor
+    // autoSaveAllBuffers saves modified real files
     fileBuf.m_data.insert("auto saved content\n");
     fileBuf.markModified();
     ws.autoSaveAllBuffers();
@@ -443,8 +422,6 @@ TEST(WorkspaceTest, JjNewAndJjUndoCoverSuccessFailureReloadAndHistoryReset)
 
     bool allowNew{ false };
     bool allowUndo{ false };
-    std::string activeBaseCommit{ "commit_v1" };
-    std::string baseFileText{ "v1\n" };
 
     auto mockJj = [&](const std::filesystem::path&, const std::vector<std::string>& args) -> rogue::JjCommandOutput
     {
@@ -452,23 +429,14 @@ TEST(WorkspaceTest, JjNewAndJjUndoCoverSuccessFailureReloadAndHistoryReset)
         if (!args.empty() && args[0] == "--ignore-working-copy") ++idx;
         if (idx >= args.size()) return rogue::JjCommandOutput{ 1, {} };
 
-        if (args[idx] == "log") return rogue::JjCommandOutput{ 0, activeBaseCommit + "\n" };
-        if (args[idx] == "file" && (idx + 1ULL) < args.size() && args[idx + 1ULL] == "show")
-        {
-            return rogue::JjCommandOutput{ 0, baseFileText };
-        }
         if (args[idx] == "new")
         {
             if (!allowNew) return rogue::JjCommandOutput{ 1, {} };
-            activeBaseCommit = "commit_v2";
-            baseFileText = readDiskFile(trackedFile);
             return rogue::JjCommandOutput{ 0, {} };
         }
         if (args[idx] == "undo")
         {
             if (!allowUndo) return rogue::JjCommandOutput{ 1, {} };
-            activeBaseCommit = "commit_v1";
-            baseFileText = "v1\n";
             // Simulate jj restoring CRLF content on disk
             writeDiskFile(trackedFile, "v1\r\n");
             return rogue::JjCommandOutput{ 0, {} };
@@ -495,27 +463,30 @@ TEST(WorkspaceTest, JjNewAndJjUndoCoverSuccessFailureReloadAndHistoryReset)
     buf.replaceText("v2_dirty_text\n");
     buf.markModified();
 
-    // Failed jjNew still auto-saved dirty buffer but keeps old history commit
+    const std::string fileKey{ ws.historyKeyFor(buf) };
+
+    // Failed jjNew still auto-saved dirty buffer but keeps existing history
     EXPECT_FALSE(ws.jjNew("msg"));
     EXPECT_EQ(readDiskFile(trackedFile), "v2_dirty_text\n");
-    EXPECT_EQ(ws.m_history.m_baseCommitId, "commit_v1");
+    ASSERT_NE(ws.m_history.subtreeFor(fileKey), nullptr);
+    EXPECT_EQ(ws.m_history.subtreeFor(fileKey)->m_changeCount, 1ULL);
 
-    // Successful jjNew resets history onto commit_v2 and re-anchors tracked files
+    // Successful jjNew discards old history and re-anchors tracked files
     allowNew = true;
     EXPECT_TRUE(ws.jjNew("checkpoint"));
-    EXPECT_EQ(ws.m_history.m_baseCommitId, "commit_v2");
-    EXPECT_FALSE(ws.undoActiveBuffer()); // Freshly anchored at commit_v2 base
+    EXPECT_EQ(ws.m_history.subtreeFor(fileKey)->m_changeCount, 0ULL);
+    EXPECT_FALSE(ws.undoActiveBuffer());
 
     // Failed jjUndo returns false
     EXPECT_FALSE(ws.jjUndo());
 
-    // Successful jjUndo reloads disk text (stripping \r), clamps cursor, resets history, syncs tags
+    // Successful jjUndo reloads disk text (stripping \r), clamps cursor, discards history, syncs tags
     ws.getActiveWindow().m_cursorIndex = 100ULL;
     allowUndo = true;
     EXPECT_TRUE(ws.jjUndo());
-    EXPECT_EQ(ws.m_history.m_baseCommitId, "commit_v1");
     EXPECT_EQ(buf.m_data.toString(), "v1\n");
     EXPECT_FALSE(buf.m_modified);
+    EXPECT_EQ(ws.m_history.subtreeFor(fileKey)->m_changeCount, 0ULL);
     EXPECT_LE(ws.getActiveWindow().m_cursorIndex, buf.m_data.logicalSize());
 }
 
@@ -1016,4 +987,3 @@ TEST(WorkspaceVisualModeTest, ReconcileCursorsSyncsVisualStateAndShiftsVisualAnc
     EXPECT_EQ(win2->m_visualAnchor, 4ULL);
     EXPECT_EQ(win2->m_secondaryCursors[0].m_visualAnchor, 9ULL);
 }
-

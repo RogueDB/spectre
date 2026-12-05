@@ -11,7 +11,6 @@
 
 #include "actor/input.h"
 #include "actor/user.h"
-#include "algorithms/history.h"
 #include "commands/replace_workflow.h"
 #include "compositor/compositor.h"
 #include "document/buffer.h"
@@ -406,10 +405,10 @@ TEST(ReplaceWorkflowTest, ExecuteReplaceWorkflowInFilesWritesOpenAndUnopenedFile
     EXPECT_EQ(readFileBytes(openFile), "VALUE alpha VALUE\n");
     EXPECT_EQ(readFileBytes(closedFile), "VALUE beta\n");
 
-    // Disk anchor was refreshed so verifyIntegrity remains Clean (no false external drift)
-    EXPECT_EQ(
-        ws.m_history.verifyIntegrity(ws.historyKeyFor(openBuf), openBuf.m_data.toString(), openFile),
-        rogue::DriftStatus::Clean);
+    // History remains clean and undoable without false external drift
+    EXPECT_TRUE(ws.undoActiveBuffer());
+    EXPECT_EQ(openBuf.m_data.toString(), "token alpha token\n");
+    EXPECT_EQ(readFileBytes(openFile), "token alpha token\n");
 }
 
 // -----------------------------------------------------------------------------

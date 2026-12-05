@@ -186,7 +186,7 @@ namespace rogue
             win.m_preferredColumn = buf->m_savedPreferredColumn;
             win.snapScrollOffset(win.m_cursorIndex);
         }
-        
+
         void closeSelectedFindBuffer(
             Compositor& compositor,
             MenuSession& session,
@@ -280,11 +280,11 @@ namespace rogue
         }
         else if (!buf.m_filePath.empty() && buf.m_filePath[0] != '[')
         {
-            ws.m_history.verifyIntegrity(fileKey, currentText, std::filesystem::path{ buf.m_filePath });
+            ws.m_history.verifyOrDiscardExternalChanges(fileKey, currentText, std::filesystem::path{ buf.m_filePath });
         }
         else
         {
-            ws.m_history.verifyIntegrity(fileKey, currentText);
+            ws.m_history.verifyOrDiscardExternalChanges(fileKey, currentText);
         }
 
         GraphMenuModel& menu{ compositor.m_graphMenu };
@@ -415,7 +415,7 @@ namespace rogue
             acceptNewFileMenu(compositor, session, scratchPreview);
             return;
         }
-        
+
         std::string overrideTargetPath{};
         size_t overrideTargetLine{ 0ULL };
         if (auto* analysisSrc{ std::get_if<CodeAnalysisSource>(&session.m_source) })
@@ -580,7 +580,7 @@ namespace rogue
                 const std::string currentText{ targetBuf->m_data.toString() };
                 if (!targetBuf->m_filePath.empty() && targetBuf->m_filePath[0] != '[')
                 {
-                    ws.m_history.verifyIntegrity(targetKey, currentText, std::filesystem::path{ targetBuf->m_filePath });
+                    ws.m_history.verifyOrDiscardExternalChanges(targetKey, currentText, std::filesystem::path{ targetBuf->m_filePath });
                 }
 
                 if (auto updated{ executeHistoryGraphAction(menu, ws.m_history, req, currentText) })

@@ -5,44 +5,11 @@
 #include <charconv>
 #include <cstdint>
 #include <fstream>
-#include <iterator>
 #include <optional>
 #include <utility>
 
 namespace rogue
 {
-    namespace
-    {
-        inline constexpr std::string_view kSessionHistoryMagic{ "SHS2" };
-        inline constexpr uint32_t kMaxHistoryWorkspaces{ 4096U };
-
-        void writeStreamU32(std::ostream& out, const uint32_t v)
-        {
-            const char bytes[4]{
-                static_cast<char>(v & 0xFFU),
-                static_cast<char>((v >> 8U) & 0xFFU),
-                static_cast<char>((v >> 16U) & 0xFFU),
-                static_cast<char>((v >> 24U) & 0xFFU)
-            };
-            out.write(bytes, 4);
-        }
-
-        [[nodiscard]] bool readSpanU32(
-            const std::string_view buf,
-            size_t& pos,
-            uint32_t& out) noexcept
-        {
-            if ((buf.size() - pos) < 4ULL) return false;
-            const auto* b{ reinterpret_cast<const uint8_t*>(buf.data() + pos) };
-            out = static_cast<uint32_t>(b[0]) |
-                  (static_cast<uint32_t>(b[1]) << 8U) |
-                  (static_cast<uint32_t>(b[2]) << 16U) |
-                  (static_cast<uint32_t>(b[3]) << 24U);
-            pos += 4ULL;
-            return true;
-        }
-    } // namespace
-
     bool isVirtualHelpPath(const std::string_view path) noexcept
     {
         return path == kHelpBufferPath;
@@ -503,13 +470,19 @@ namespace rogue
 
     Session::Session(std::filesystem::path configPath, std::filesystem::path historyPath)
         : m_configPath(std::move(configPath))
-        , m_historyPath(historyPath.empty() ? (m_configPath.parent_path() / kDefaultHistoryFileName) : std::move(historyPath))
+        , m_historyPath(historyPath.empty() ? (m_configPath.parent_path() / "history") : std::move(historyPath))
         , m_lastSaveTime(std::chrono::steady_clock::now())
     {
     }
 
     bool Session::save(const Compositor& compositor)
     {
+        std::error_code dirEc{};
+        if (m_configPath.has_parent_path())
+        {
+            std::filesystem::create_directories(m_configPath.parent_path(), dirEc);
+        }
+
         std::ofstream out{ m_configPath, std::ios::binary | std::ios::trunc };
         if (!out.is_open()) return false;
 
@@ -622,8 +595,8 @@ namespace rogue
             const std::string_view val{ std::string_view(line).substr(eq + 1ULL) };
 
             switch (section)
-            { 
-            	case SessionSection::Root:
+            {
+                case SessionSection::Root:
                     parseRootEntry(key, val, requestedActiveWorkspace, m_swapCapsEsc, result.m_warnings);
                     break;
                 case SessionSection::Workspace:
@@ -660,124 +633,49 @@ namespace rogue
 
     bool Session::saveHistory(const Compositor& compositor) const
     {
-        std::ofstream out{ m_historyPath, std::ios::binary | std::ios::trunc };
-        if (!out.is_open()) return false;
-
-        std::vector<std::pair<uint32_t, std::string>> serializedBlocks{};
-        serializedBlocks.reserve(compositor.m_workspaces.size());
-
-        for (size_t wsIdx{ 0ULL }; wsIdx < compositor.m_workspaces.size(); ++wsIdx)
+        bool allOk{ true };
+        for (const auto& wsPtr : compositor.m_workspaces)
         {
-            const Workspace& ws{ *compositor.m_workspaces[wsIdx] };
-            const HistoryGraph& hist{ ws.m_history };
-            // Skip workspaces that only contain the global commit root + unmodified file roots
-            if (hist.m_files.empty() || hist.m_nodes.size() <= (hist.m_files.size() + 1ULL)) continue;
+            if (!wsPtr) continue;
+            const Workspace& ws{ *wsPtr };
+            const std::filesystem::path rootDir{ ws.activeDirectory() };
+            if (rootDir.empty()) continue;
 
-            serializedBlocks.emplace_back(static_cast<uint32_t>(wsIdx), hist.serializeHistoryLog());
-        }
-
-        if (!serializedBlocks.empty())
-        {
-            out.write(kSessionHistoryMagic.data(), static_cast<std::streamsize>(kSessionHistoryMagic.size()));
-            writeStreamU32(out, static_cast<uint32_t>(serializedBlocks.size()));
-
-            for (const auto& [wsIdx, blob] : serializedBlocks)
+            for (const Buffer* buf : ws.m_openBuffers)
             {
-                writeStreamU32(out, wsIdx);
-                writeStreamU32(out, static_cast<uint32_t>(blob.size()));
-                out.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+                if (!buf || buf->m_filePath.empty() || isVirtualHelpPath(buf->m_filePath)) continue;
+                const std::string fileKey{ ws.historyKeyFor(*buf) };
+                const FileSubtreeState* sub{ ws.m_history.subtreeFor(fileKey) };
+                if (!sub || sub->m_changeCount == 0ULL) continue;
+
+                if (!ws.m_history.saveFileHistory(rootDir, fileKey))
+                {
+                    allOk = false;
+                }
             }
         }
-
-        out.flush();
-        return out.good();
+        return allOk;
     }
 
     void Session::loadHistory(Compositor& compositor, std::vector<std::string>& warnings) const
     {
-        std::error_code ec{};
-        if (!std::filesystem::exists(m_historyPath, ec) || ec) return;
-
-        std::ifstream in{ m_historyPath, std::ios::binary };
-        if (!in.is_open()) return;
-
-        const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        if (content.empty()) return;
-
-        const std::string_view view{ content };
-        if (view.size() < (kSessionHistoryMagic.size() + 4ULL) ||
-            !view.starts_with(kSessionHistoryMagic))
+        (void)warnings;
+        for (const auto& wsPtr : compositor.m_workspaces)
         {
-            warnings.push_back("Corrupt history in " + m_historyPath.string() + "; discarded.");
-            return;
-        }
+            if (!wsPtr) continue;
+            Workspace& ws{ *wsPtr };
+            const std::filesystem::path rootDir{ ws.activeDirectory() };
+            if (rootDir.empty()) continue;
 
-        size_t pos{ kSessionHistoryMagic.size() };
-        uint32_t blockCount{ 0U };
-        if (!readSpanU32(view, pos, blockCount) || blockCount > kMaxHistoryWorkspaces)
-        {
-            warnings.push_back("Corrupt history in " + m_historyPath.string() + "; discarded.");
-            return;
-        }
-
-        for (uint32_t i{ 0U }; i < blockCount; ++i)
-        {
-            uint32_t wsIdx{ 0U };
-            uint32_t blockLen{ 0U };
-            if (!readSpanU32(view, pos, wsIdx) ||
-                !readSpanU32(view, pos, blockLen) ||
-                blockLen > (view.size() - pos))
-            {
-                warnings.push_back("Corrupt history in " + m_historyPath.string() + "; discarded.");
-                return;
-            }
-
-            const std::string_view block{ view.substr(pos, blockLen) };
-            pos += blockLen;
-
-            if (wsIdx >= compositor.m_workspaces.size() || !compositor.m_workspaces[wsIdx]) continue;
-
-            Workspace& ws{ *compositor.m_workspaces[wsIdx] };
-            HistoryGraph staged{ "", ws.m_history.m_baseResolver };
-            if (!staged.deserializeHistoryLog(block))
-            {
-                warnings.push_back(
-                    "Corrupt history in " + m_historyPath.string() +
-                    " for workspace " + std::to_string(wsIdx) + "; discarded.");
-                continue;
-            }
-
-            // If jj commit moved externally since last session, reset history onto the live base commit
-            const std::string liveBase{ ws.m_jjClient.getBaseCommitId().value_or(staged.m_baseCommitId) };
-            if (!staged.m_baseCommitId.empty() && !liveBase.empty() && staged.m_baseCommitId != liveBase)
-            {
-                warnings.push_back("jj base commit changed since last session; history reset.");
-                ws.m_history.resetForNewCommit(liveBase);
-                continue;
-            }
-
-            ws.m_history = std::move(staged);
             for (const Buffer* buf : ws.m_openBuffers)
             {
-                if (!buf || isVirtualHelpPath(buf->m_filePath) || buf->m_filePath.empty()) continue;
+                if (!buf || buf->m_filePath.empty() || isVirtualHelpPath(buf->m_filePath)) continue;
                 const std::string fileKey{ ws.historyKeyFor(*buf) };
                 if (!ws.m_history.subtreeFor(fileKey))
                 {
-                    ws.anchorBufferHistory(*buf, true);
-                }
-                else
-                {
-                    ws.m_history.syncExternalChanges(
-                        fileKey,
-                        buf->m_data.toString(),
-                        std::filesystem::path{ buf->m_filePath });
+                    ws.m_history.loadFileHistory(rootDir, fileKey, buf->m_data.toString());
                 }
             }
-        }
-
-        if (pos != view.size())
-        {
-            warnings.push_back("Corrupt history in " + m_historyPath.string() + "; discarded.");
         }
     }
 
