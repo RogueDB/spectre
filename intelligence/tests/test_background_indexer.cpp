@@ -87,7 +87,7 @@ TEST(BackgroundIndexerTest, PathHashingCacheResolutionRelativePathAndMetadata)
     ScopedTempDir tmp{ "rogue_bg_indexer_helpers" };
     const std::filesystem::path cachePath{ rogue::resolveIndexCachePath(tmp.m_dir, tmp.m_dir / "cache_root") };
     EXPECT_EQ(cachePath, tmp.m_dir / "cache_root" / rogue::kDefaultIndexFileName);
-    EXPECT_EQ(cachePath.parent_path(), tmp.m_dir / "cache_root");
+    EXPECT_EQ(cachePath.parent_path(), tmp.m_dir / "cache_root" / ".spectre");
     EXPECT_EQ(cachePath.filename(), "spectre.index");
 
     // Default path (no override) places spectre.index in the workspace root

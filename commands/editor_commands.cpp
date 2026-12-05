@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -18,19 +20,6 @@ namespace rogue
 {
     namespace
     {
-        struct FocusEntry
-        {
-            Action m_action;
-            Direction m_dir;
-        };
-
-        constexpr std::array<FocusEntry, 4> kFocusTable{{
-            { Action::FocusWindowLeft,  Direction::Left  },
-            { Action::FocusWindowRight, Direction::Right },
-            { Action::FocusWindowUp,    Direction::Up    },
-            { Action::FocusWindowDown,  Direction::Down  }
-        }};
-
         struct ActiveCursorState
         {
             size_t m_offset{ 0ULL };
@@ -51,34 +40,58 @@ namespace rogue
             bool m_linewise{ false };
         };
 
-        [[nodiscard]] constexpr bool isHorizontalSpace(const char ch) noexcept
+        enum CharClassBit : uint8_t
         {
-            return ch == ' ' || ch == '\t';
+            kCharHorizSpace = 1U << 0U,
+            kCharBlankLine  = 1U << 1U,
+            kCharInnerWord  = 1U << 2U
+        };
+
+        constexpr std::array<uint8_t, 256> kCharClassTable = []() constexpr {
+            std::array<uint8_t, 256> t{};
+            t[static_cast<uint8_t>(' ')]  = kCharHorizSpace | kCharBlankLine;
+            t[static_cast<uint8_t>('\t')] = kCharHorizSpace | kCharBlankLine;
+            t[static_cast<uint8_t>('\r')] = kCharBlankLine;
+            t[static_cast<uint8_t>('_')]  = kCharInnerWord;
+            for (size_t c{ 'a' }; c <= 'z'; ++c) t[c] = kCharInnerWord;
+            for (size_t c{ 'A' }; c <= 'Z'; ++c) t[c] = kCharInnerWord;
+            for (size_t c{ '0' }; c <= '9'; ++c) t[c] = kCharInnerWord;
+            for (size_t c{ 0x80U }; c < 256ULL; ++c) t[c] = kCharInnerWord;
+            return t;
+        }();
+
+        [[nodiscard]] constexpr bool hasCharClass(const char ch, const uint8_t mask) noexcept
+        {
+            return (kCharClassTable[static_cast<uint8_t>(ch)] & mask) != 0U;
         }
 
-        [[nodiscard]] constexpr bool isBlankLineChar(const char ch) noexcept
+        [[nodiscard]] constexpr bool isHorizontalSpace(const char ch) noexcept { return hasCharClass(ch, kCharHorizSpace); }
+        [[nodiscard]] constexpr bool isInnerWordChar(const char ch) noexcept   { return hasCharClass(ch, kCharInnerWord); }
+
+        template <size_t N>
+        [[nodiscard]] bool actionInSet(const Action action, const std::array<Action, N>& list) noexcept
         {
-            return ch == ' ' || ch == '\t' || ch == '\r';
+            return std::find(list.begin(), list.end(), action) != list.end();
         }
 
-        [[nodiscard]] bool isInnerWordChar(const char ch) noexcept
-        {
-            const unsigned char u{ static_cast<unsigned char>(ch) };
-            return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
-                   (u >= '0' && u <= '9') || u == '_' || u >= 0x80U;
-        }
+        constexpr std::array<Action, 4> kInclusiveChangeMotions{
+            Action::FindCharForward, Action::FindCharBackward,
+            Action::WordEndNext, Action::WordStartPrevious
+        };
 
-        [[nodiscard]] constexpr bool isInclusiveChangeMotion(const Action action) noexcept
-        {
-            return action == Action::FindCharForward ||
-                   action == Action::FindCharBackward ||
-                   action == Action::WordEndNext ||
-                   action == Action::WordStartPrevious;
-        }
+        constexpr std::array<Action, 4> kVisualDeleteActions{
+            Action::VisualDelete, Action::DeleteAtCursor,
+            Action::DeleteBehindCursor, Action::InsertDelete
+        };
 
         [[nodiscard]] constexpr uint32_t effectiveCount(const uint32_t count) noexcept
         {
-            return (count == 0U) ? 1U : count;
+            return std::max(1U, count);
+        }
+
+        [[nodiscard]] constexpr size_t clampSignedOffset(const ptrdiff_t value, const size_t maxVal) noexcept
+        {
+            return std::min(static_cast<size_t>(std::max<ptrdiff_t>(0, value)), maxVal);
         }
 
         template <typename Seq>
@@ -97,12 +110,11 @@ namespace rogue
             return pos;
         }
 
-        [[nodiscard]] bool isBlankSpan(const Buffer& buf, const size_t from, const size_t to, const bool allowCr) noexcept
+        [[nodiscard]] bool isBlankSpan(const Buffer& buf, const size_t from, const size_t to, const uint8_t mask) noexcept
         {
             for (size_t i{ from }; i < to; ++i)
             {
-                const char ch{ buf.m_data[i] };
-                if (!(allowCr ? isBlankLineChar(ch) : isHorizontalSpace(ch))) return false;
+                if (!hasCharClass(buf.m_data[i], mask)) return false;
             }
             return true;
         }
@@ -137,7 +149,7 @@ namespace rogue
             }
             if (clampedTo > pfx.size())
             {
-                const size_t sStart{ (clampedFrom > pfx.size()) ? (clampedFrom - pfx.size()) : 0ULL };
+                const size_t sStart{ std::max(clampedFrom, pfx.size()) - pfx.size() };
                 out.append(sfx.substr(sStart, (clampedTo - pfx.size()) - sStart));
             }
             return out;
@@ -154,7 +166,7 @@ namespace rogue
             for (uint32_t i{ 0U }; i < count && lineEnd < totalBytes; ++i)
             {
                 lineEnd = findLineEnd(buf.m_data, totalBytes, lineEnd);
-                if (lineEnd < totalBytes) ++lineEnd;
+                lineEnd += static_cast<size_t>(lineEnd < totalBytes);
             }
             return extractByteRange(buf, lineStart, lineEnd);
         }
@@ -166,10 +178,8 @@ namespace rogue
             const bool skipIndent = false)
         {
             std::string out{ "\n" };
-            if (skipIndent) return out;
-
             const size_t totalBytes{ buf.m_data.logicalSize() };
-            if (totalBytes == 0ULL) return out;
+            if (skipIndent || totalBytes == 0ULL) return out;
 
             const size_t lineStart{ findLineStart(buf.m_data, totalBytes, cursorOffset) };
             const size_t cap{ std::min(maxIndentOffset, totalBytes) };
@@ -197,7 +207,7 @@ namespace rogue
         void sortCursorsByOffset(std::vector<ActiveCursorState>& cursors) noexcept
         {
             std::sort(cursors.begin(), cursors.end(), [](const ActiveCursorState& a, const ActiveCursorState& b) noexcept {
-                return (a.m_offset != b.m_offset) ? (a.m_offset < b.m_offset) : (a.m_isPrimary && !b.m_isPrimary);
+                return std::tie(a.m_offset, b.m_isPrimary) < std::tie(b.m_offset, a.m_isPrimary);
             });
         }
 
@@ -251,14 +261,12 @@ namespace rogue
                 {
                     foundPrimary = true;
                     assignPrimaryCursor(win, c);
+                    continue;
                 }
-                else
-                {
-                    win.m_secondaryCursors.push_back(SecondaryCursor{
-                        c.m_offset, c.m_preferredColumn, c.m_hasYank,
-                        std::move(c.m_yankText), c.m_yankLinewise, c.m_visualAnchor
-                    });
-                }
+                win.m_secondaryCursors.push_back(SecondaryCursor{
+                    c.m_offset, c.m_preferredColumn, c.m_hasYank,
+                    std::move(c.m_yankText), c.m_yankLinewise, c.m_visualAnchor
+                });
             }
 
             if (!foundPrimary && !win.m_secondaryCursors.empty())
@@ -279,29 +287,33 @@ namespace rogue
             size_t outIdx{ 0ULL };
             for (size_t i{ 1ULL }; i < cursors.size(); ++i)
             {
-                if (cursors[i].m_offset == cursors[outIdx].m_offset)
+                if (cursors[i].m_offset != cursors[outIdx].m_offset)
                 {
-                    if (cursors[i].m_isPrimary) cursors[outIdx].m_isPrimary = true;
-                    if (!cursors[outIdx].m_hasYank && cursors[i].m_hasYank)
-                    {
-                        cursors[outIdx].m_hasYank = true;
-                        cursors[outIdx].m_yankText = std::move(cursors[i].m_yankText);
-                        cursors[outIdx].m_yankLinewise = cursors[i].m_yankLinewise;
-                    }
-                    cursors[outIdx].m_origBegin = std::min(cursors[outIdx].m_origBegin, cursors[i].m_origBegin);
-                    cursors[outIdx].m_origEnd = std::max(cursors[outIdx].m_origEnd, cursors[i].m_origEnd);
+                    if (++outIdx != i) cursors[outIdx] = std::move(cursors[i]);
+                    continue;
                 }
-                else if (++outIdx != i)
+                cursors[outIdx].m_isPrimary = cursors[outIdx].m_isPrimary || cursors[i].m_isPrimary;
+                if (!cursors[outIdx].m_hasYank && cursors[i].m_hasYank)
                 {
-                    cursors[outIdx] = std::move(cursors[i]);
+                    cursors[outIdx].m_hasYank = true;
+                    cursors[outIdx].m_yankText = std::move(cursors[i].m_yankText);
+                    cursors[outIdx].m_yankLinewise = cursors[i].m_yankLinewise;
                 }
+                cursors[outIdx].m_origBegin = std::min(cursors[outIdx].m_origBegin, cursors[i].m_origBegin);
+                cursors[outIdx].m_origEnd = std::max(cursors[outIdx].m_origEnd, cursors[i].m_origEnd);
             }
             cursors.resize(outIdx + 1ULL);
 
             if (cursors.size() != initialCount) win.invalidateCursorUndoBatches();
         }
 
-        void storeCursorYank(User& user, Window& win, ActiveCursorState& c, std::string text, const bool linewise, const bool multiCursor)
+        void storeCursorYank(
+            User& user,
+            Window& win,
+            ActiveCursorState& c,
+            std::string text,
+            const bool linewise,
+            const bool multiCursor)
         {
             if (multiCursor)
             {
@@ -309,12 +321,10 @@ namespace rogue
                 c.m_yankLinewise = linewise;
                 if (c.m_isPrimary && !text.empty()) user.yankSpan(text, linewise);
                 c.m_yankText = std::move(text);
+                return;
             }
-            else
-            {
-                win.clearPerCursorYanks();
-                if (!text.empty()) user.yankSpan(text, linewise);
-            }
+            win.clearPerCursorYanks();
+            if (!text.empty()) user.yankSpan(text, linewise);
         }
 
         void applyCursorDeltas(
@@ -327,9 +337,8 @@ namespace rogue
             size_t prevOffset{ 0ULL };
             for (size_t i{ 0ULL }; i < cursors.size(); ++i)
             {
-                const ptrdiff_t shifted{ static_cast<ptrdiff_t>(cursors[i].m_offset) + cumulative };
-                size_t clamped{ (shifted < 0) ? 0ULL : std::min(static_cast<size_t>(shifted), finalSize) };
-                if (i > 0ULL && clamped < prevOffset) clamped = prevOffset;
+                size_t clamped{ clampSignedOffset(static_cast<ptrdiff_t>(cursors[i].m_offset) + cumulative, finalSize) };
+                if (i > 0ULL) clamped = std::max(clamped, prevOffset);
                 cursors[i].m_offset = clamped;
                 if (syncVisualAnchor) cursors[i].m_visualAnchor = clamped;
                 prevOffset = clamped;
@@ -352,39 +361,36 @@ namespace rogue
                 CursorEditSpan& sp{ spans[i] };
                 const ptrdiff_t newBegin{ static_cast<ptrdiff_t>(sp.m_curBegin) + cumulative };
                 const ptrdiff_t newEnd{ static_cast<ptrdiff_t>(sp.m_curEnd) + cumulative + deltas[i] };
+                cumulative += deltas[i];
 
-                sp.m_curBegin = (newBegin < 0) ? 0ULL : std::min(static_cast<size_t>(newBegin), finalSize);
-                if (newEnd < static_cast<ptrdiff_t>(sp.m_curBegin))
-                {
-                    const size_t underflow{ static_cast<size_t>(static_cast<ptrdiff_t>(sp.m_curBegin) - newEnd) };
-                    sp.m_origBegin = (sp.m_origBegin > underflow) ? (sp.m_origBegin - underflow) : 0ULL;
-                    sp.m_origEnd = std::min(sp.m_origEnd, beforeSize);
-                    sp.m_curBegin = (sp.m_curBegin > underflow) ? (sp.m_curBegin - underflow) : 0ULL;
-                    sp.m_curEnd = sp.m_curBegin;
-                }
-                else
+                sp.m_curBegin = clampSignedOffset(newBegin, finalSize);
+                if (newEnd >= static_cast<ptrdiff_t>(sp.m_curBegin))
                 {
                     sp.m_curEnd = std::min(static_cast<size_t>(newEnd), finalSize);
+                    continue;
                 }
 
-                cumulative += deltas[i];
+                const size_t underflow{ static_cast<size_t>(static_cast<ptrdiff_t>(sp.m_curBegin) - newEnd) };
+                sp.m_origBegin -= std::min(sp.m_origBegin, underflow);
+                sp.m_origEnd = std::min(sp.m_origEnd, beforeSize);
+                sp.m_curBegin -= std::min(sp.m_curBegin, underflow);
+                sp.m_curEnd = sp.m_curBegin;
             }
         }
 
-        [[nodiscard]] std::vector<CursorEditSpan> makeEditSpans(const std::vector<ActiveCursorState>& cursors, const bool useOrigBounds)
+        [[nodiscard]] std::vector<CursorEditSpan> makeEditSpans(
+            const std::vector<ActiveCursorState>& cursors,
+            const bool useOrigBounds)
         {
             std::vector<CursorEditSpan> spans{};
             spans.reserve(std::max<size_t>(cursors.size(), 1ULL));
             for (const ActiveCursorState& c : cursors)
             {
-                spans.push_back(useOrigBounds
-                    ? CursorEditSpan{ c.m_origBegin, c.m_origEnd, c.m_offset, c.m_offset }
-                    : CursorEditSpan{ c.m_offset, c.m_offset, c.m_offset, c.m_offset });
+                const size_t oBegin{ useOrigBounds ? c.m_origBegin : c.m_offset };
+                const size_t oEnd{ useOrigBounds ? c.m_origEnd : c.m_offset };
+                spans.push_back(CursorEditSpan{ oBegin, oEnd, c.m_offset, c.m_offset });
             }
-            if (spans.empty() && useOrigBounds)
-            {
-                spans.push_back(CursorEditSpan{ 0ULL, 0ULL, 0ULL, 0ULL });
-            }
+            if (spans.empty() && useOrigBounds) spans.push_back(CursorEditSpan{});
             return spans;
         }
 
@@ -396,12 +402,12 @@ namespace rogue
             }
         }
 
-        void finalizeMultiCursorCommit(
+        void finalizeCursorCommit(
             Buffer& buf,
             Window& win,
             std::vector<ActiveCursorState>& cursors,
             const uint32_t committedCount,
-            const bool multiCursor = true)
+            const bool multiCursor)
         {
             const size_t preDedupCount{ cursors.size() };
             deduplicateActiveCursors(win, cursors);
@@ -409,25 +415,20 @@ namespace rogue
 
             if (committedCount > 0U)
             {
-                if (multiCursor)
-                {
-                    if (cursors.size() == preDedupCount) win.recordUndoBatch(committedCount);
-                }
-                else
-                {
-                    recordSingleUndoIfTracked(win);
-                }
+                if (!multiCursor) recordSingleUndoIfTracked(win);
+                else if (cursors.size() == preDedupCount) win.recordUndoBatch(committedCount);
             }
             finalizeCursorAndScroll(buf, win);
         }
 
         template <typename Fn>
-        void runMultiCursorCommit(
+        void runCursorCommit(
             Buffer& buf,
             Window& win,
             Workspace* ws,
             const std::vector<char>& mnemonic,
             std::vector<ActiveCursorState>& cursors,
+            const bool multiCursor,
             Fn&& mutateOne)
         {
             const std::string beforeText{ ws ? buf.m_data.toString() : std::string{} };
@@ -438,8 +439,7 @@ namespace rogue
             {
                 const size_t i{ idx - 1ULL };
                 const size_t sizeBefore{ buf.m_data.logicalSize() };
-                size_t floorOffset{ cursors[i].m_offset };
-                if (!mutateOne(i, floorOffset)) continue;
+                if (!mutateOne(i)) continue;
 
                 anyMutated = true;
                 deltas[i] = static_cast<ptrdiff_t>(buf.m_data.logicalSize()) - static_cast<ptrdiff_t>(sizeBefore);
@@ -449,49 +449,66 @@ namespace rogue
             if (anyMutated) buf.syncTaggedLinesWithText();
 
             const uint32_t committedCount{
-                (anyMutated && ws && ws->commitBufferChange(buf, beforeText, mnemonic).has_value()) ? 1U : 0U
+                static_cast<uint32_t>(anyMutated && ws && ws->commitBufferChange(buf, beforeText, mnemonic).has_value())
             };
-            finalizeMultiCursorCommit(buf, win, cursors, committedCount);
+            finalizeCursorCommit(buf, win, cursors, committedCount, multiCursor);
+        }
+
+        void ensureInsertCaptureStarted(
+            Buffer& buf,
+            Window& win,
+            Workspace* ws,
+            const std::vector<ActiveCursorState>& cursors,
+            const bool multiCursor,
+            const std::string_view recordedCmds)
+        {
+            if (!ws) return;
+            const bool activeForBuf{ ws->m_pendingEdit.m_active && ws->m_pendingEdit.m_buffer == &buf };
+            const bool spanMismatch{ multiCursor && ws->m_pendingEdit.m_spans.size() != cursors.size() };
+            if (!activeForBuf || spanMismatch)
+            {
+                if (multiCursor) ws->beginMultiCursorEditCapture(buf, buf.m_data.toString(), makeEditSpans(cursors, false), { 'i' });
+                if (!multiCursor) ws->beginEditCapture(buf, static_cast<uint32_t>(win.m_cursorIndex), { 'i' });
+            }
+            for (const char ch : recordedCmds) ws->appendEditCommand(ch);
+        }
+
+        void expandSpanForCursorMove(Workspace* ws, const size_t spanIdx, const size_t pos) noexcept
+        {
+            if (!ws || spanIdx >= ws->m_pendingEdit.m_spans.size()) return;
+            CursorEditSpan& sp{ ws->m_pendingEdit.m_spans[spanIdx] };
+            if (pos < sp.m_curBegin)
+            {
+                const size_t diff{ sp.m_curBegin - pos };
+                sp.m_origBegin -= std::min(sp.m_origBegin, diff);
+                sp.m_curBegin = pos;
+                return;
+            }
+            if (pos > sp.m_curEnd)
+            {
+                sp.m_origEnd = std::min(sp.m_origEnd + (pos - sp.m_curEnd), ws->m_pendingEdit.m_beforeText.size());
+                sp.m_curEnd = pos;
+            }
         }
 
         template <typename Fn>
-        void runMultiInsertMutation(
+        void runInsertMutation(
             Buffer& buf,
             Window& win,
             Workspace* ws,
             std::vector<ActiveCursorState>& cursors,
-            const char recordedCmd,
+            const bool multiCursor,
+            const std::string_view recordedCmds,
             const bool deduplicateAfter,
             Fn&& mutateOne)
         {
-            if (ws && (!ws->m_pendingEdit.m_active ||
-                       ws->m_pendingEdit.m_buffer != &buf ||
-                       ws->m_pendingEdit.m_spans.size() != cursors.size()))
-            {
-                ws->beginMultiCursorEditCapture(buf, buf.m_data.toString(), makeEditSpans(cursors, false), { 'i' });
-            }
-            if (ws && recordedCmd != '\0') ws->appendEditCommand(recordedCmd);
+            ensureInsertCaptureStarted(buf, win, ws, cursors, multiCursor, recordedCmds);
 
             std::vector<ptrdiff_t> deltas(cursors.size(), 0);
             for (size_t idx{ cursors.size() }; idx > 0ULL; --idx)
             {
                 const size_t i{ idx - 1ULL };
-                if (ws && i < ws->m_pendingEdit.m_spans.size())
-                {
-                    CursorEditSpan& sp{ ws->m_pendingEdit.m_spans[i] };
-                    const size_t pos{ cursors[i].m_offset };
-                    if (pos < sp.m_curBegin)
-                    {
-                        const size_t diff{ sp.m_curBegin - pos };
-                        sp.m_origBegin = (sp.m_origBegin > diff) ? (sp.m_origBegin - diff) : 0ULL;
-                        sp.m_curBegin = pos;
-                    }
-                    else if (pos > sp.m_curEnd)
-                    {
-                        sp.m_origEnd = std::min(sp.m_origEnd + (pos - sp.m_curEnd), ws->m_pendingEdit.m_beforeText.size());
-                        sp.m_curEnd = pos;
-                    }
-                }
+                if (multiCursor) expandSpanForCursorMove(ws, i, cursors[i].m_offset);
 
                 const size_t sizeBefore{ buf.m_data.logicalSize() };
                 mutateOne(cursors[i]);
@@ -500,9 +517,9 @@ namespace rogue
 
             const size_t finalSize{ buf.m_data.logicalSize() };
             applyCursorDeltas(cursors, deltas, finalSize);
-            applyMultiCursorSpanDeltas(ws, deltas, finalSize);
+            if (multiCursor) applyMultiCursorSpanDeltas(ws, deltas, finalSize);
             buf.syncTaggedLinesWithText();
-            if (deduplicateAfter) deduplicateActiveCursors(win, cursors);
+            if (multiCursor && deduplicateAfter) deduplicateActiveCursors(win, cursors);
             storeActiveCursors(win, cursors);
             buf.m_data.moveCursor(win.m_cursorIndex);
             finalizeCursorAndScroll(buf, win);
@@ -515,6 +532,7 @@ namespace rogue
             Workspace* ws,
             std::vector<ActiveCursorState>& cursors,
             const std::vector<char>& mnemonic,
+            const bool multiCursor,
             const bool trimLinewiseNewline,
             const bool syncVisualAnchors)
         {
@@ -533,17 +551,16 @@ namespace rogue
                 }
                 cursors[i].m_origEnd = std::max(from, to);
 
-                if (from < cursors[i].m_origEnd)
-                {
-                    const size_t sizeBefore{ buf.m_data.logicalSize() };
-                    deleteRange(buf, cursors[i].m_offset, from, cursors[i].m_origEnd, false);
-                    deltas[i] = static_cast<ptrdiff_t>(buf.m_data.logicalSize()) - static_cast<ptrdiff_t>(sizeBefore);
-                    minEditedStart = from;
-                }
-                else
+                if (from >= cursors[i].m_origEnd)
                 {
                     cursors[i].m_offset = std::min(from, buf.m_data.logicalSize());
+                    continue;
                 }
+
+                const size_t sizeBefore{ buf.m_data.logicalSize() };
+                deleteRange(buf, cursors[i].m_offset, from, cursors[i].m_origEnd, false);
+                deltas[i] = static_cast<ptrdiff_t>(buf.m_data.logicalSize()) - static_cast<ptrdiff_t>(sizeBefore);
+                minEditedStart = from;
             }
 
             applyCursorDeltas(cursors, deltas, buf.m_data.logicalSize(), syncVisualAnchors);
@@ -553,7 +570,8 @@ namespace rogue
 
             if (ws)
             {
-                ws->beginMultiCursorEditCapture(buf, std::move(beforeText), makeEditSpans(cursors, true), mnemonic);
+                std::vector<CursorEditSpan> spans{ multiCursor ? makeEditSpans(cursors, true) : std::vector<CursorEditSpan>{} };
+                ws->beginMultiCursorEditCapture(buf, std::move(beforeText), std::move(spans), mnemonic);
             }
 
             storeActiveCursors(win, cursors);
@@ -561,19 +579,12 @@ namespace rogue
             finalizeCursorAndScroll(buf, win);
         }
 
-        template <typename Fn>
-        void runCommittedMutation(Buffer& buf, Window& win, const MultiCommand& cmd, Workspace* ws, Fn&& mutate)
-        {
-            const std::string beforeText{ ws ? buf.m_data.toString() : std::string{} };
-            mutate();
-            if (ws && ws->commitBufferChange(buf, beforeText, encodeCommandMnemonic(cmd)).has_value())
-            {
-                recordSingleUndoIfTracked(win);
-            }
-            finalizeCursorAndScroll(buf, win);
-        }
-
-        void insertTextAtOffset(Buffer& buf, size_t& cursorOffset, const std::string_view text, const uint32_t reps = 1U, const bool advanceCursor = true)
+        void insertTextAtOffset(
+            Buffer& buf,
+            size_t& cursorOffset,
+            const std::string_view text,
+            const uint32_t reps = 1U,
+            const bool advanceCursor = true)
         {
             const size_t insertPos{ cursorOffset };
             buf.m_data.moveCursor(insertPos);
@@ -587,11 +598,9 @@ namespace rogue
 
         void exitVisualModeIfActive(User& user, Window& win) noexcept
         {
-            if (user.m_mode == Mode::Visual)
-            {
-                win.exitVisualMode();
-                user.m_mode = Mode::Normal;
-            }
+            if (user.m_mode != Mode::Visual) return;
+            win.exitVisualMode();
+            user.m_mode = Mode::Normal;
         }
 
         void exitSelectionModes(User& user, Window& win) noexcept
@@ -632,7 +641,13 @@ namespace rogue
         }
 
         template <typename SourceT>
-        void launchReplaceMenu(Compositor& compositor, Workspace& ws, User& user, Window& win, SourceT&& src, Buffer& scratchPreview)
+        void launchReplaceMenu(
+            Compositor& compositor,
+            Workspace& ws,
+            User& user,
+            Window& win,
+            SourceT&& src,
+            Buffer& scratchPreview)
         {
             ws.dismissCompletionPopup();
             exitSelectionModes(user, win);
@@ -641,11 +656,9 @@ namespace rogue
 
         void stepCursorBackOnLine(Buffer& buf, size_t& cursorOffset) noexcept
         {
-            if (cursorOffset > 0ULL)
-            {
-                const size_t prev{ buf.m_data.prevCodepointOffset(cursorOffset) };
-                if (prev < buf.m_data.logicalSize() && buf.m_data[prev] != '\n') cursorOffset = prev;
-            }
+            if (cursorOffset == 0ULL) return;
+            const size_t prev{ buf.m_data.prevCodepointOffset(cursorOffset) };
+            if (prev < buf.m_data.logicalSize() && buf.m_data[prev] != '\n') cursorOffset = prev;
         }
 
         void applyUndoOrRedo(
@@ -672,7 +685,7 @@ namespace rogue
                 if (trackBatches || done > 1U)
                 {
                     if (isRedo) win.pushUndoBatchFromRedo(done);
-                    else win.pushRedoBatch(done);
+                    if (!isRedo) win.pushRedoBatch(done);
                 }
             }
             finalizeCursorAndScroll(buf, win);
@@ -682,32 +695,25 @@ namespace rogue
         {
             auto applyOne = [&](const size_t off) {
                 if (untag) user.untagLine(buf, off);
-                else user.toggleTag(buf, off);
+                if (!untag) user.toggleTag(buf, off);
             };
 
-            if (user.m_mode != Mode::MultiCursor && win.hasMultipleCursors())
-            {
-                win.normalizeCursors(true);
-                std::vector<size_t> offsets{};
-                offsets.reserve(1ULL + win.m_secondaryCursors.size());
-                offsets.push_back(win.m_cursorIndex);
-                for (const SecondaryCursor& sc : win.m_secondaryCursors) offsets.push_back(sc.m_offset);
-                std::sort(offsets.begin(), offsets.end());
-
-                size_t prevLine{ SIZE_MAX };
-                for (const size_t off : offsets)
-                {
-                    const size_t ln{ lineIndexAtOffset(buf, off) };
-                    if (ln != prevLine)
-                    {
-                        applyOne(off);
-                        prevLine = ln;
-                    }
-                }
-            }
-            else
+            if (user.m_mode == Mode::MultiCursor || !win.hasMultipleCursors())
             {
                 applyOne(win.m_cursorIndex);
+                return;
+            }
+
+            const auto cursors{ collectActiveCursors(win) };
+            size_t prevLine{ SIZE_MAX };
+            for (const ActiveCursorState& c : cursors)
+            {
+                const size_t ln{ lineIndexAtOffset(buf, c.m_offset) };
+                if (ln != prevLine)
+                {
+                    applyOne(c.m_offset);
+                    prevLine = ln;
+                }
             }
         }
 
@@ -717,8 +723,8 @@ namespace rogue
             for (size_t i{ startPos }; i > 0ULL; --i)
             {
                 const char ch{ buf.m_data[i - 1ULL] };
-                if (ch == '}') ++depth;
-                else if (ch == '{')
+                depth += static_cast<size_t>(ch == '}');
+                if (ch == '{')
                 {
                     if (depth == 0ULL) return i - 1ULL;
                     --depth;
@@ -727,20 +733,46 @@ namespace rogue
             return SIZE_MAX;
         }
 
-        [[nodiscard]] size_t findMatchingBraceForward(const Buffer& buf, const size_t openBrace, const size_t totalBytes) noexcept
+        [[nodiscard]] size_t findMatchingBraceForward(
+            const Buffer& buf,
+            const size_t openBrace,
+            const size_t totalBytes) noexcept
         {
             size_t depth{ 0ULL };
             for (size_t i{ openBrace + 1ULL }; i < totalBytes; ++i)
             {
                 const char ch{ buf.m_data[i] };
-                if (ch == '{') ++depth;
-                else if (ch == '}')
+                depth += static_cast<size_t>(ch == '{');
+                if (ch == '}')
                 {
                     if (depth == 0ULL) return i;
                     --depth;
                 }
             }
             return SIZE_MAX;
+        }
+
+        [[nodiscard]] InnerContextRange resolveBlankLineBraceRange(
+            const Buffer& buf,
+            const size_t lineStart,
+            const size_t totalBytes) noexcept
+        {
+            const size_t openBrace{ findEnclosingBraceBackward(buf, lineStart) };
+            if (openBrace == SIZE_MAX) return InnerContextRange{ 0ULL, totalBytes, true };
+
+            const size_t closeBrace{ findMatchingBraceForward(buf, openBrace, totalBytes) };
+            if (closeBrace == SIZE_MAX) return InnerContextRange{ 0ULL, totalBytes, true };
+
+            const size_t openLineStart{ findLineStart(buf.m_data, totalBytes, openBrace) };
+            const bool onlySpaceBeforeOpen{ isBlankSpan(buf, openLineStart, openBrace, kCharHorizSpace) };
+            const size_t blockStart{ onlySpaceBeforeOpen ? openLineStart : openBrace };
+
+            size_t blockEnd{ closeBrace + 1ULL };
+            const size_t closeLineEnd{ findLineEnd(buf.m_data, totalBytes, blockEnd) };
+            const bool onlySpaceAfterClose{ isBlankSpan(buf, blockEnd, closeLineEnd, kCharBlankLine) };
+            if (onlySpaceAfterClose && closeLineEnd < totalBytes) blockEnd = closeLineEnd + 1ULL;
+
+            return InnerContextRange{ blockStart, blockEnd, onlySpaceBeforeOpen && onlySpaceAfterClose };
         }
 
         [[nodiscard]] InnerContextRange resolveInnerContextRange(
@@ -754,56 +786,34 @@ namespace rogue
             const size_t pos{ std::min(cursorOffset, totalBytes) };
             const size_t lineStart{ findLineStart(buf.m_data, totalBytes, pos) };
             const size_t lineEnd{ findLineEnd(buf.m_data, totalBytes, pos) };
-            const size_t lineEndWithNewline{ (lineEnd < totalBytes) ? (lineEnd + 1ULL) : lineEnd };
-            const bool isWhitespaceOnlyLine{ isBlankSpan(buf, lineStart, lineEnd, true) };
 
-            if (!isWhitespaceOnlyLine && buf.m_language != Language::None)
+            if (isBlankSpan(buf, lineStart, lineEnd, kCharBlankLine))
+            {
+                return resolveBlankLineBraceRange(buf, lineStart, totalBytes);
+            }
+
+            if (buf.m_language != Language::None)
             {
                 if (TreeSitterAdapter* adapter{ ws.getOrInitializeAdapter(buf.m_language) })
                 {
-                    const AstInnerRange astRange{ adapter->findInnerRange(const_cast<Buffer&>(buf), pos) };
-                    if (astRange.m_found && !astRange.m_linewise &&
-                        astRange.m_begin > 0ULL && astRange.m_begin <= totalBytes &&
-                        buf.m_data[astRange.m_begin - 1ULL] == '(' &&
-                        astRange.m_end < totalBytes && buf.m_data[astRange.m_end] == ')' &&
-                        pos >= astRange.m_begin && pos <= astRange.m_end)
-                    {
-                        return InnerContextRange{ astRange.m_begin, astRange.m_end, false };
-                    }
+                    const AstInnerRange r{ adapter->findInnerRange(const_cast<Buffer&>(buf), pos) };
+                    const bool insideParens{
+                        r.m_found && !r.m_linewise && r.m_begin > 0ULL && r.m_end < totalBytes &&
+                        buf.m_data[r.m_begin - 1ULL] == '(' && buf.m_data[r.m_end] == ')' &&
+                        pos >= r.m_begin && pos <= r.m_end
+                    };
+                    if (insideParens) return InnerContextRange{ r.m_begin, r.m_end, false };
                 }
-            }
-
-            if (isWhitespaceOnlyLine)
-            {
-                const size_t openBrace{ findEnclosingBraceBackward(buf, lineStart) };
-                if (openBrace != SIZE_MAX)
-                {
-                    const size_t closeBrace{ findMatchingBraceForward(buf, openBrace, totalBytes) };
-                    if (closeBrace != SIZE_MAX)
-                    {
-                        const size_t openLineStart{ findLineStart(buf.m_data, totalBytes, openBrace) };
-                        const bool onlySpaceBeforeOpen{ isBlankSpan(buf, openLineStart, openBrace, false) };
-                        const size_t blockStart{ onlySpaceBeforeOpen ? openLineStart : openBrace };
-
-                        size_t blockEnd{ closeBrace + 1ULL };
-                        const size_t closeLineEnd{ findLineEnd(buf.m_data, totalBytes, blockEnd) };
-                        const bool onlySpaceAfterClose{ isBlankSpan(buf, blockEnd, closeLineEnd, true) };
-                        if (onlySpaceAfterClose && closeLineEnd < totalBytes) blockEnd = closeLineEnd + 1ULL;
-
-                        return InnerContextRange{ blockStart, blockEnd, onlySpaceBeforeOpen && onlySpaceAfterClose };
-                    }
-                }
-                return InnerContextRange{ 0ULL, totalBytes, true };
             }
 
             if (pos >= lineEnd || isHorizontalSpace(buf.m_data[pos]))
             {
-                return InnerContextRange{ lineStart, lineEndWithNewline, true };
+                return InnerContextRange{ lineStart, lineEnd + static_cast<size_t>(lineEnd < totalBytes), true };
             }
 
             const bool matchWord{ isInnerWordChar(buf.m_data[pos]) };
             auto sameTokenClass = [matchWord](const char ch) noexcept {
-                return matchWord ? isInnerWordChar(ch) : (!isHorizontalSpace(ch) && !isInnerWordChar(ch));
+                return !isHorizontalSpace(ch) && (isInnerWordChar(ch) == matchWord);
             };
 
             size_t tokStart{ pos };
@@ -842,7 +852,7 @@ namespace rogue
                 endPos = singleCursorWin->m_cursorIndex;
                 singleCursorWin->m_cursorIndex = saved;
             }
-            else
+            if (!singleCursorWin)
             {
                 uint32_t probeCol{ preferredCol };
                 dispatchMotionOnlyAt(buf, endPos, probeCol, cmd);
@@ -851,10 +861,13 @@ namespace rogue
             const size_t totalBytes{ buf.m_data.logicalSize() };
             const size_t from{ std::min(cursorOffset, endPos) };
             size_t to{ std::min(std::max(cursorOffset, endPos), totalBytes) };
-            if (entersInsert && endPos != cursorOffset && isInclusiveChangeMotion(cmd.m_action))
-            {
-                to = advanceOneUtf8Char(buf, to);
-            }
+
+            // WordEndNext ('e') is inclusive for all operators (d/c/y); backward/find Change motions remain inclusive
+            const bool inclusiveEnd{
+                (cmd.m_action == Action::WordEndNext && endPos >= cursorOffset) ||
+                (entersInsert && endPos != cursorOffset && actionInSet(cmd.m_action, kInclusiveChangeMotions))
+            };
+            if (inclusiveEnd && to < totalBytes) to = advanceOneUtf8Char(buf, to);
             return InnerContextRange{ from, to, false };
         }
 
@@ -865,10 +878,7 @@ namespace rogue
             const MultiCommand& cmd,
             Workspace* ws)
         {
-            const bool isDelete{
-                cmd.m_action == Action::VisualDelete || cmd.m_action == Action::DeleteAtCursor ||
-                cmd.m_action == Action::DeleteBehindCursor || cmd.m_action == Action::InsertDelete
-            };
+            const bool isDelete{ actionInSet(cmd.m_action, kVisualDeleteActions) };
             const bool isYank{ cmd.m_action == Action::VisualYank };
             const bool isChange{ cmd.m_action == Action::VisualChange };
             const bool isPaste{ cmd.m_action == Action::PasteAfter || cmd.m_action == Action::PasteBefore };
@@ -888,9 +898,8 @@ namespace rogue
             }
 
             std::sort(cursors.begin(), cursors.end(), [](const ActiveCursorState& a, const ActiveCursorState& b) noexcept {
-                if (a.m_origBegin != b.m_origBegin) return a.m_origBegin < b.m_origBegin;
-                if (a.m_origEnd != b.m_origEnd) return a.m_origEnd < b.m_origEnd;
-                return a.m_isPrimary && !b.m_isPrimary;
+                return std::tie(a.m_origBegin, a.m_origEnd, b.m_isPrimary) <
+                       std::tie(b.m_origBegin, b.m_origEnd, a.m_isPrimary);
             });
 
             std::vector<std::pair<std::string, bool>> pastePayloads{};
@@ -928,7 +937,7 @@ namespace rogue
 
             if (isChange)
             {
-                deleteRangesAndEnterInsert(user, buf, win, ws, cursors, mnemonic, linewise, true);
+                deleteRangesAndEnterInsert(user, buf, win, ws, cursors, mnemonic, multiCursor, linewise, true);
                 recordIfRepeatable(user, cmd);
                 return true;
             }
@@ -952,8 +961,8 @@ namespace rogue
                 }
 
                 const size_t sizeBefore{ buf.m_data.logicalSize() };
+                cursors[i].m_offset = std::min(from, buf.m_data.logicalSize());
                 if (from < to) deleteRange(buf, cursors[i].m_offset, from, to, false);
-                else cursors[i].m_offset = std::min(from, buf.m_data.logicalSize());
 
                 if (hasPasteText)
                 {
@@ -971,12 +980,12 @@ namespace rogue
             if (anyMutated) buf.syncTaggedLinesWithText();
 
             const uint32_t committedCount{
-                (anyMutated && ws && ws->commitBufferChange(buf, beforeText, mnemonic).has_value()) ? 1U : 0U
+                static_cast<uint32_t>(anyMutated && ws && ws->commitBufferChange(buf, beforeText, mnemonic).has_value())
             };
 
             win.exitVisualMode();
             user.m_mode = Mode::Normal;
-            finalizeMultiCursorCommit(buf, win, cursors, committedCount, multiCursor);
+            finalizeCursorCommit(buf, win, cursors, committedCount, multiCursor);
             recordIfRepeatable(user, cmd);
             return true;
         }
@@ -1001,62 +1010,254 @@ namespace rogue
             session.m_model.m_selectedIndex = state.m_selectedIndex;
             session.m_model.clampSelection();
         }
+
+        void handlePostInsertCharCompletion(const Buffer& buf, const Window& win, Workspace& ws, const char32_t targetChar)
+        {
+            if (isCompletionDismissChar(targetChar))
+            {
+                ws.dismissCompletionPopup();
+                return;
+            }
+
+            const size_t pos{ std::min(win.m_cursorIndex, buf.m_data.logicalSize()) };
+            const size_t tailLen{ std::min<size_t>(pos, 2ULL) };
+            char tail[2]{};
+            for (size_t k{ 0ULL }; k < tailLen; ++k) tail[k] = buf.m_data[pos - tailLen + k];
+
+            if (shouldAutoTriggerCompletion(targetChar, std::string_view{ tail, tailLen }, tailLen))
+            {
+                ws.triggerCompletionPopup(false);
+                return;
+            }
+            if (ws.isCompletionPopupActive()) ws.dismissCompletionPopup();
+        }
+
+        struct MenuTagCtx
+        {
+            Compositor& m_comp;
+            Workspace& m_ws;
+            User& m_user;
+            Buffer& m_buf;
+            Window& m_win;
+            const MultiCommand& m_cmd;
+            Buffer& m_scratch;
+            std::string m_rootDir;
+        };
+
+        struct WindowModeCtx
+        {
+            Compositor& m_comp;
+            Workspace& m_ws;
+            User& m_user;
+            Buffer& m_buf;
+            Window& m_win;
+            const MultiCommand& m_cmd;
+            bool& m_running;
+        };
+
+        struct MutationCtx
+        {
+            User& m_user;
+            Buffer& m_buf;
+            Window& m_win;
+            const MultiCommand& m_cmd;
+            Workspace* m_ws;
+            bool m_multiCursor;
+            std::vector<ActiveCursorState>& m_cursors;
+            const std::vector<char>& m_mnemonic;
+        };
+
+        void handleFocusDirection(WindowModeCtx& ctx, const Direction dir)
+        {
+            exitSelectionModes(ctx.m_user, ctx.m_win);
+            if (Window* next{ ctx.m_ws.findWindowInDirection(&ctx.m_win, ctx.m_win.m_x, ctx.m_win.m_y, dir) })
+            {
+                ctx.m_ws.setActiveWindow(*next);
+                Buffer& nextBuf{ next->getDocument() };
+                next->m_cursorIndex = std::min(next->m_cursorIndex, nextBuf.m_data.logicalSize());
+                nextBuf.m_data.moveCursor(next->m_cursorIndex);
+            }
+            recordIfRepeatable(ctx.m_user, ctx.m_cmd);
+        }
+
+        void handleInsertModeEntry(WindowModeCtx& ctx, const char tag)
+        {
+            if (ctx.m_user.m_mode == Mode::MultiCursor) return;
+            exitVisualModeIfActive(ctx.m_user, ctx.m_win);
+
+            const bool multiCursor{ ctx.m_win.hasMultipleCursors() };
+            auto cursors{ collectActiveCursors(ctx.m_win) };
+            if (tag != 'i')
+            {
+                for (ActiveCursorState& c : cursors)
+                {
+                    if (tag == 'a') moveRight(ctx.m_buf, c.m_offset, 1U);
+                    if (tag == 'I') moveToLineStart(ctx.m_buf, c.m_offset);
+                }
+                deduplicateActiveCursors(ctx.m_win, cursors);
+            }
+
+            storeActiveCursors(ctx.m_win, cursors);
+            if (tag != 'i') finalizeCursorAndScroll(ctx.m_buf, ctx.m_win);
+
+            if (multiCursor) ctx.m_ws.beginMultiCursorEditCapture(ctx.m_buf, ctx.m_buf.m_data.toString(), makeEditSpans(cursors, false), { tag });
+            if (!multiCursor) ctx.m_ws.beginEditCapture(ctx.m_buf, static_cast<uint32_t>(ctx.m_win.m_cursorIndex), { tag });
+
+            ctx.m_user.m_mode = Mode::Insert;
+            recordIfRepeatable(ctx.m_user, ctx.m_cmd);
+        }
+
+        void handleInsertModeNewLine(WindowModeCtx& ctx)
+        {
+            if (ctx.m_user.m_mode == Mode::MultiCursor) return;
+            exitVisualModeIfActive(ctx.m_user, ctx.m_win);
+
+            const bool multiCursor{ ctx.m_win.hasMultipleCursors() };
+            auto cursors{ collectActiveCursors(ctx.m_win) };
+            std::string beforeText{ ctx.m_buf.m_data.toString() };
+
+            for (ActiveCursorState& c : cursors) c.m_offset = findLineEnd(beforeText, beforeText.size(), c.m_offset);
+            deduplicateActiveCursors(ctx.m_win, cursors);
+
+            std::vector<std::string> payloads{};
+            payloads.reserve(cursors.size());
+            for (const ActiveCursorState& c : cursors)
+            {
+                const size_t lineStart{ findLineStart(beforeText, beforeText.size(), c.m_offset) };
+                size_t indentEnd{ lineStart };
+                while (indentEnd < c.m_offset && isHorizontalSpace(beforeText[indentEnd])) ++indentEnd;
+                payloads.push_back("\n" + beforeText.substr(lineStart, indentEnd - lineStart));
+            }
+
+            for (size_t idx{ cursors.size() }; idx > 0ULL; --idx)
+            {
+                const size_t i{ idx - 1ULL };
+                ctx.m_buf.m_data.moveCursor(cursors[i].m_offset);
+                ctx.m_buf.m_data.insert(payloads[i]);
+            }
+            ctx.m_buf.markModified();
+
+            std::vector<CursorEditSpan> spans{};
+            spans.reserve(cursors.size());
+            size_t cumulativeInserted{ 0ULL };
+            for (size_t i{ 0ULL }; i < cursors.size(); ++i)
+            {
+                const size_t origPos{ cursors[i].m_offset };
+                const size_t curBegin{ origPos + cumulativeInserted };
+                const size_t curEnd{ curBegin + payloads[i].size() };
+                cursors[i].m_offset = curEnd;
+                spans.push_back(CursorEditSpan{ origPos, origPos, curBegin, curEnd });
+                cumulativeInserted += payloads[i].size();
+            }
+
+            if (!multiCursor) spans.clear();
+            ctx.m_ws.beginMultiCursorEditCapture(ctx.m_buf, std::move(beforeText), std::move(spans), { 'A' });
+            storeActiveCursors(ctx.m_win, cursors);
+            ctx.m_buf.m_data.moveCursor(ctx.m_win.m_cursorIndex);
+            finalizeCursorAndScroll(ctx.m_buf, ctx.m_win);
+            ctx.m_user.m_mode = Mode::Insert;
+            recordIfRepeatable(ctx.m_user, ctx.m_cmd);
+        }
+
+        void handleEscapeAction(WindowModeCtx& ctx)
+        {
+            if (ctx.m_user.m_mode == Mode::MultiCursor)
+            {
+                ctx.m_win.m_isMultiCursorMode = false;
+                ctx.m_win.snapToFirstCursor();
+                ctx.m_user.m_mode = Mode::Normal;
+                ctx.m_win.m_preferredColumn = getCursorVisualColumn(ctx.m_buf, ctx.m_win.m_cursorIndex);
+                ctx.m_buf.m_data.moveCursor(ctx.m_win.m_cursorIndex);
+                recordIfRepeatable(ctx.m_user, ctx.m_cmd);
+                return;
+            }
+
+            if (ctx.m_user.m_mode == Mode::Visual)
+            {
+                ctx.m_win.exitVisualMode();
+                ctx.m_user.m_mode = Mode::Normal;
+                finalizeCursorAndScroll(ctx.m_buf, ctx.m_win);
+                recordIfRepeatable(ctx.m_user, ctx.m_cmd);
+                return;
+            }
+
+            if (ctx.m_user.m_mode == Mode::Insert)
+            {
+                if (ctx.m_ws.isCompletionPopupActive())
+                {
+                    ctx.m_ws.dismissCompletionPopup();
+                    return;
+                }
+
+                const bool singleCursor{ !ctx.m_win.hasMultipleCursors() };
+                ctx.m_ws.commitEditCapture(ctx.m_buf);
+                ctx.m_ws.autoSaveBuffer(ctx.m_buf);
+                if (singleCursor) recordSingleUndoIfTracked(ctx.m_win);
+
+                stepCursorBackOnLine(ctx.m_buf, ctx.m_win.m_cursorIndex);
+                for (SecondaryCursor& sc : ctx.m_win.m_secondaryCursors) stepCursorBackOnLine(ctx.m_buf, sc.m_offset);
+                ctx.m_buf.m_data.moveCursor(ctx.m_win.m_cursorIndex);
+            }
+            if (ctx.m_user.m_mode == Mode::Normal) ctx.m_win.clearSecondaryCursors();
+
+            if (ctx.m_buf.m_isDirty) ctx.m_ws.highlightBuffer(ctx.m_buf);
+            finalizeCursorAndScroll(ctx.m_buf, ctx.m_win);
+            ctx.m_user.m_mode = Mode::Normal;
+            recordIfRepeatable(ctx.m_user, ctx.m_cmd);
+        }
+
+        [[nodiscard]] bool handleCompletionPopupKey(
+            User& user,
+            Buffer& buf,
+            Window& win,
+            const MultiCommand& cmd,
+            Workspace* ws)
+        {
+            if (!ws || user.m_mode != Mode::Insert || !ws->isCompletionPopupActive()) return false;
+            if (cmd.m_action == Action::MoveDown) { ws->moveCompletionPopupSelection(1); return true; }
+            if (cmd.m_action == Action::MoveUp)   { ws->moveCompletionPopupSelection(-1); return true; }
+            if (cmd.m_action != Action::InsertNewline && !(cmd.m_action == Action::InsertChar && cmd.m_targetChar == U'\t'))
+            {
+                return false;
+            }
+
+            if (!ws->m_pendingEdit.m_active || ws->m_pendingEdit.m_buffer != &buf)
+            {
+                ws->beginEditCapture(buf, static_cast<uint32_t>(win.m_cursorIndex), { 'i' });
+            }
+            if (!ws->acceptCompletionPopup()) return false;
+            finalizeCursorAndScroll(buf, win);
+            return true;
+        }
     } // namespace
 
     void executeOperatorSpanCommand(User& user, Buffer& buf, Window& win, const MultiCommand& cmd, Workspace* ws)
     {
         if (user.m_mode == Mode::MultiCursor) return;
 
+        const bool multiCursor{ win.hasMultipleCursors() };
         const bool entersInsert{ cmd.m_operator == Operator::ChangeForward || cmd.m_operator == Operator::ChangeBackward };
         const std::vector<char> mnemonic{ encodeCommandMnemonic(cmd) };
 
-        if (!win.hasMultipleCursors())
-        {
-            const InnerContextRange r{
-                computeOperatorTargetSpan(buf, &win, win.m_cursorIndex, win.m_preferredColumn, cmd, entersInsert, ws)
-            };
-
-            if (r.m_begin < r.m_end)
-            {
-                win.clearPerCursorYanks();
-                user.yankSpan(extractByteRange(buf, r.m_begin, r.m_end), r.m_linewise);
-
-                if (cmd.m_operator != Operator::Yank)
-                {
-                    std::string beforeText{};
-                    if (ws)
-                    {
-                        if (entersInsert) ws->beginEditCapture(buf, static_cast<uint32_t>(r.m_begin), mnemonic);
-                        else beforeText = buf.m_data.toString();
-                    }
-
-                    deleteRange(buf, win.m_cursorIndex, r.m_begin, r.m_end);
-
-                    if (entersInsert) user.m_mode = Mode::Insert;
-                    else if (ws && ws->commitBufferChange(buf, beforeText, mnemonic).has_value())
-                    {
-                        recordSingleUndoIfTracked(win);
-                    }
-                }
-            }
-
-            finalizeCursorAndScroll(buf, win);
-            recordIfRepeatable(user, cmd);
-            return;
-        }
-
         std::vector<ActiveCursorState> cursors{ collectActiveCursors(win) };
+        bool anyNonEmpty{ false };
         for (ActiveCursorState& c : cursors)
         {
             const InnerContextRange r{
-                computeOperatorTargetSpan(buf, nullptr, c.m_offset, c.m_preferredColumn, cmd, entersInsert, ws)
+                computeOperatorTargetSpan(buf, multiCursor ? nullptr : &win, c.m_offset, c.m_preferredColumn, cmd, entersInsert, ws)
             };
             c.m_origBegin = r.m_begin;
             c.m_origEnd = r.m_end;
-            storeCursorYank(user, win, c, extractByteRange(buf, r.m_begin, r.m_end), r.m_linewise, true);
+            if (r.m_begin < r.m_end)
+            {
+                anyNonEmpty = true;
+                storeCursorYank(user, win, c, extractByteRange(buf, r.m_begin, r.m_end), r.m_linewise, multiCursor);
+                continue;
+            }
+            if (multiCursor) storeCursorYank(user, win, c, {}, r.m_linewise, true);
         }
 
-        if (cmd.m_operator == Operator::Yank)
+        if (cmd.m_operator == Operator::Yank || (!multiCursor && !anyNonEmpty))
         {
             storeActiveCursors(win, cursors);
             finalizeCursorAndScroll(buf, win);
@@ -1066,25 +1267,24 @@ namespace rogue
 
         if (entersInsert)
         {
-            deleteRangesAndEnterInsert(user, buf, win, ws, cursors, mnemonic, false, false);
+            deleteRangesAndEnterInsert(user, buf, win, ws, cursors, mnemonic, multiCursor, false, false);
+            recordIfRepeatable(user, cmd);
+            return;
         }
-        else
-        {
-            size_t minDeletedStart{ buf.m_data.logicalSize() };
-            runMultiCursorCommit(buf, win, ws, mnemonic, cursors, [&](const size_t i, size_t& floorOffset) {
-                const size_t from{ cursors[i].m_origBegin };
-                const size_t to{ std::min(cursors[i].m_origEnd, minDeletedStart) };
-                if (from >= to)
-                {
-                    cursors[i].m_offset = std::min(from, buf.m_data.logicalSize());
-                    return false;
-                }
-                deleteRange(buf, cursors[i].m_offset, from, to, false);
-                floorOffset = cursors[i].m_offset;
-                minDeletedStart = from;
-                return true;
-            });
-        }
+
+        size_t minDeletedStart{ buf.m_data.logicalSize() };
+        runCursorCommit(buf, win, ws, mnemonic, cursors, multiCursor, [&](const size_t i) {
+            const size_t from{ cursors[i].m_origBegin };
+            const size_t to{ std::min(cursors[i].m_origEnd, minDeletedStart) };
+            if (from >= to)
+            {
+                cursors[i].m_offset = std::min(from, buf.m_data.logicalSize());
+                return false;
+            }
+            deleteRange(buf, cursors[i].m_offset, from, to, false);
+            minDeletedStart = from;
+            return true;
+        });
 
         recordIfRepeatable(user, cmd);
     }
@@ -1119,53 +1319,49 @@ namespace rogue
         bool& running,
         Buffer& scratchPreview)
     {
-        User& user{ compositor.getUser() };
-
-        switch (cmd.m_action)
-        {
-            case Action::StartNumberedMacroRecord:
-                user.m_macros.toggleRecording(cmd.m_count);
+        using MacroHandler = std::function<void(Compositor&, const MultiCommand&, bool&, Buffer&)>;
+        static const std::unordered_map<Action, MacroHandler> kHandlers{
+            { Action::StartNumberedMacroRecord, [](Compositor& comp, const MultiCommand& c, bool&, Buffer&) {
+                User& user{ comp.getUser() };
+                user.m_macros.toggleRecording(c.m_count);
                 if (!user.m_macros.m_isRecording && !user.m_macros.getSlot(user.m_macros.m_activeSlot).empty())
                 {
                     user.m_macros.m_lastAction = MultiCommand{ Action::ExecuteMacro, Operator::None, 1U, 0 };
                 }
-                return true;
-
-            case Action::SelectMacro:
-                openStandardMenu(compositor, user, SelectMacroSource{}, InputMode::Normal, true, scratchPreview);
-                return true;
-
-            case Action::ExecuteMacro:
-            {
+            }},
+            { Action::SelectMacro, [](Compositor& comp, const MultiCommand&, bool&, Buffer& scratch) {
+                openStandardMenu(comp, comp.getUser(), SelectMacroSource{}, InputMode::Normal, true, scratch);
+            }},
+            { Action::ExecuteMacro, [](Compositor& comp, const MultiCommand& c, bool& run, Buffer& scratch) {
+                User& user{ comp.getUser() };
                 const uint32_t slot{ user.m_macros.m_activeSlot % static_cast<uint32_t>(MacroBank::kSlotCount) };
                 user.m_macros.m_activeSlot = slot;
-                replayMacroSteps(compositor, user.m_macros.getSlot(slot), effectiveCount(cmd.m_count), running, scratchPreview);
+                replayMacroSteps(comp, user.m_macros.getSlot(slot), effectiveCount(c.m_count), run, scratch);
                 user.m_macros.m_lastAction = MultiCommand{ Action::ExecuteMacro, Operator::None, 1U, 0 };
-                return true;
-            }
-
-            case Action::RepeatLastAction:
-            {
+            }},
+            { Action::RepeatLastAction, [](Compositor& comp, const MultiCommand& c, bool& run, Buffer& scratch) {
+                User& user{ comp.getUser() };
                 const MultiCommand last{ user.m_macros.m_lastAction };
-                if (last.m_action == Action::None || isMacroControlAction(last.m_action)) return true;
+                if (last.m_action == Action::None || isMacroControlAction(last.m_action)) return;
 
-                const uint32_t repeatCount{ effectiveCount(cmd.m_count) };
+                const uint32_t repeatCount{ effectiveCount(c.m_count) };
                 if (last.m_action == Action::ExecuteMacro)
                 {
                     const uint32_t slot{ user.m_macros.m_activeSlot % static_cast<uint32_t>(MacroBank::kSlotCount) };
-                    replayMacroSteps(compositor, user.m_macros.getSlot(slot), repeatCount, running, scratchPreview);
+                    replayMacroSteps(comp, user.m_macros.getSlot(slot), repeatCount, run, scratch);
                 }
-                else
+                if (last.m_action != Action::ExecuteMacro)
                 {
-                    replayMacroSteps(compositor, { last }, repeatCount, running, scratchPreview);
+                    replayMacroSteps(comp, { last }, repeatCount, run, scratch);
                 }
                 user.m_macros.m_lastAction = last;
-                return true;
-            }
+            }}
+        };
 
-            default:
-                return false;
-        }
+        const auto it{ kHandlers.find(cmd.m_action) };
+        if (it == kHandlers.end()) return false;
+        it->second(compositor, cmd, running, scratchPreview);
+        return true;
     }
 
     bool executeMenuAndTagCommand(
@@ -1177,136 +1373,109 @@ namespace rogue
         const MultiCommand& cmd,
         Buffer& scratchPreview)
     {
-        const std::string rootDir{ ws.activeDirectory().empty() ? "." : ws.activeDirectory() };
-
-        switch (cmd.m_action)
-        {
-            case Action::NewFile:
-                openStandardMenu(compositor, user, NewFileSource{ rootDir }, InputMode::Insert, false, scratchPreview);
-                return true;
-
-            case Action::HistoryMenu:
-                ws.dismissCompletionPopup();
-                exitSelectionModes(user, win);
-                compositor.getActiveMenu().close();
-                openHistoryMenu(compositor);
-                user.m_mode = Mode::Menu;
-                return true;
-
-            case Action::CodeAnalysis:
-            {
-                if (!compositor.getRepoAnalysis().m_valid || compositor.getRepoAnalysis().m_dirty)
+        using Handler = std::function<void(MenuTagCtx&)>;
+        static const std::unordered_map<Action, Handler> kHandlers{
+            { Action::NewFile, [](MenuTagCtx& c) {
+                openStandardMenu(c.m_comp, c.m_user, NewFileSource{ c.m_rootDir }, InputMode::Insert, false, c.m_scratch);
+            }},
+            { Action::HistoryMenu, [](MenuTagCtx& c) {
+                c.m_ws.dismissCompletionPopup();
+                exitSelectionModes(c.m_user, c.m_win);
+                c.m_comp.getActiveMenu().close();
+                openHistoryMenu(c.m_comp);
+                c.m_user.m_mode = Mode::Menu;
+            }},
+            { Action::CodeAnalysis, [](MenuTagCtx& c) {
+                if (!c.m_comp.getRepoAnalysis().m_valid || c.m_comp.getRepoAnalysis().m_dirty)
                 {
-                    compositor.refreshRepoAnalysis();
+                    c.m_comp.refreshRepoAnalysis();
                 }
-
                 openStandardMenu(
-                    compositor, user,
-                    CodeAnalysisSource{ &compositor.getRepoAnalysis(), rootDir, compositor.m_analysisMenuState.m_expandedKeys },
-                    InputMode::Normal, false, scratchPreview);
+                    c.m_comp, c.m_user,
+                    CodeAnalysisSource{ &c.m_comp.getRepoAnalysis(), c.m_rootDir, c.m_comp.m_analysisMenuState.m_expandedKeys },
+                    InputMode::Normal, false, c.m_scratch);
 
-                MenuSession& session{ compositor.getActiveMenu() };
-                if (!compositor.m_analysisMenuState.m_query.empty())
-                {
-                    session.setQuery(compositor.m_analysisMenuState.m_query);
-                }
-                restoreCodeAnalysisSelection(session, compositor.m_analysisMenuState);
+                MenuSession& session{ c.m_comp.getActiveMenu() };
+                if (!c.m_comp.m_analysisMenuState.m_query.empty()) session.setQuery(c.m_comp.m_analysisMenuState.m_query);
+                restoreCodeAnalysisSelection(session, c.m_comp.m_analysisMenuState);
                 session.m_model.m_showPreview = true;
-                refreshPreviewForMenu(compositor, scratchPreview);
-                return true;
-            }
-
-            case Action::Undo:
-            case Action::Redo:
-                applyUndoOrRedo(ws, buf, win, user.m_mode, cmd.m_count, cmd.m_action == Action::Redo);
-                return true;
-
-            case Action::FindFile:
-                openStandardMenu(compositor, user, FindFileSource{ getSearchableFiles(rootDir) }, InputMode::Insert, true, scratchPreview);
-                return true;
-
-            case Action::FindBuffer:
-                openStandardMenu(compositor, user, FindBufferSource{ ws.m_openBuffers }, InputMode::Insert, true, scratchPreview);
-                return true;
-
-            case Action::SearchBuffer:
-                openStandardMenu(compositor, user, SearchBufferSource{ &buf }, InputMode::Insert, true, scratchPreview);
-                return true;
-
-            case Action::FindContentFiles:
-                openStandardMenu(compositor, user, FindContentFilesSource{ rootDir, rootDir + "/.rogueignore" }, InputMode::Insert, false, scratchPreview);
-                return true;
-
-            case Action::FindContentBuffers:
-                openStandardMenu(compositor, user, FindContentBuffersSource{ ws.m_openBuffers }, InputMode::Insert, false, scratchPreview);
-                return true;
-
-            case Action::ReplaceInBuffer:
-                launchReplaceMenu(compositor, ws, user, win, ReplaceInBufferSource{ &buf }, scratchPreview);
-                return true;
-
-            case Action::ReplaceInBuffers:
-                launchReplaceMenu(compositor, ws, user, win, ReplaceInBuffersSource{ ws.m_openBuffers }, scratchPreview);
-                return true;
-
-            case Action::ReplaceInFiles:
-                launchReplaceMenu(compositor, ws, user, win, ReplaceInFilesSource{ rootDir, rootDir + "/.rogueignore" }, scratchPreview);
-                return true;
-
-            case Action::SelectTag:
-            {
-                user.syncTagsWithBuffers(ws.m_openBuffers, &ws.getDefaultBuffer());
+                refreshPreviewForMenu(c.m_comp, c.m_scratch);
+            }},
+            { Action::Undo, [](MenuTagCtx& c) { applyUndoOrRedo(c.m_ws, c.m_buf, c.m_win, c.m_user.m_mode, c.m_cmd.m_count, false); }},
+            { Action::Redo, [](MenuTagCtx& c) { applyUndoOrRedo(c.m_ws, c.m_buf, c.m_win, c.m_user.m_mode, c.m_cmd.m_count, true); }},
+            { Action::FindFile, [](MenuTagCtx& c) {
+                openStandardMenu(c.m_comp, c.m_user, FindFileSource{ getSearchableFiles(c.m_rootDir) }, InputMode::Insert, true, c.m_scratch);
+            }},
+            { Action::FindBuffer, [](MenuTagCtx& c) {
+                openStandardMenu(c.m_comp, c.m_user, FindBufferSource{ c.m_ws.m_openBuffers }, InputMode::Insert, true, c.m_scratch);
+            }},
+            { Action::SearchBuffer, [](MenuTagCtx& c) {
+                openStandardMenu(c.m_comp, c.m_user, SearchBufferSource{ &c.m_buf }, InputMode::Insert, true, c.m_scratch);
+            }},
+            { Action::FindContentFiles, [](MenuTagCtx& c) {
+                openStandardMenu(c.m_comp, c.m_user, FindContentFilesSource{ c.m_rootDir, c.m_rootDir + "/.rogueignore" }, InputMode::Insert, false, c.m_scratch);
+            }},
+            { Action::FindContentBuffers, [](MenuTagCtx& c) {
+                openStandardMenu(c.m_comp, c.m_user, FindContentBuffersSource{ c.m_ws.m_openBuffers }, InputMode::Insert, false, c.m_scratch);
+            }},
+            { Action::ReplaceInBuffer, [](MenuTagCtx& c) {
+                launchReplaceMenu(c.m_comp, c.m_ws, c.m_user, c.m_win, ReplaceInBufferSource{ &c.m_buf }, c.m_scratch);
+            }},
+            { Action::ReplaceInBuffers, [](MenuTagCtx& c) {
+                launchReplaceMenu(c.m_comp, c.m_ws, c.m_user, c.m_win, ReplaceInBuffersSource{ c.m_ws.m_openBuffers }, c.m_scratch);
+            }},
+            { Action::ReplaceInFiles, [](MenuTagCtx& c) {
+                launchReplaceMenu(c.m_comp, c.m_ws, c.m_user, c.m_win, ReplaceInFilesSource{ c.m_rootDir, c.m_rootDir + "/.rogueignore" }, c.m_scratch);
+            }},
+            { Action::SelectTag, [](MenuTagCtx& c) {
+                c.m_user.syncTagsWithBuffers(c.m_ws.m_openBuffers, &c.m_ws.getDefaultBuffer());
                 std::vector<TagRef> refs{};
-                refs.reserve(user.m_tags.size());
-                for (const Tag& t : user.m_tags) refs.push_back(TagRef{ t.m_buffer, t.m_filePath, t.m_byteOffset, t.m_line });
-                openStandardMenu(compositor, user, SelectTagSource{ std::move(refs) }, InputMode::Insert, true, scratchPreview);
-                return true;
-            }
-
-            case Action::ToggleTag:
-            case Action::UntagLine:
-                applyTagCommand(user, buf, win, cmd.m_action == Action::UntagLine);
-                recordIfRepeatable(user, cmd);
-                return true;
-
-            case Action::JumpToTag:
-                if (const Tag* tag{ user.getTagSlot(cmd.m_count) })
+                refs.reserve(c.m_user.m_tags.size());
+                for (const Tag& t : c.m_user.m_tags) refs.push_back(TagRef{ t.m_buffer, t.m_filePath, t.m_byteOffset, t.m_line });
+                openStandardMenu(c.m_comp, c.m_user, SelectTagSource{ std::move(refs) }, InputMode::Insert, true, c.m_scratch);
+            }},
+            { Action::ToggleTag, [](MenuTagCtx& c) { applyTagCommand(c.m_user, c.m_buf, c.m_win, false); recordIfRepeatable(c.m_user, c.m_cmd); }},
+            { Action::UntagLine, [](MenuTagCtx& c) { applyTagCommand(c.m_user, c.m_buf, c.m_win, true); recordIfRepeatable(c.m_user, c.m_cmd); }},
+            { Action::JumpToTag, [](MenuTagCtx& c) {
+                if (const Tag* tag{ c.m_user.getTagSlot(c.m_cmd.m_count) })
                 {
                     Buffer* targetBuf{ tag->m_buffer };
-                    if (!targetBuf && tag->m_filePath == ws.getDefaultBuffer().m_filePath) targetBuf = &ws.getDefaultBuffer();
-                    if (targetBuf == &ws.getDefaultBuffer()) ensureDefaultHelpPopulated(ws);
+                    if (!targetBuf && tag->m_filePath == c.m_ws.getDefaultBuffer().m_filePath) targetBuf = &c.m_ws.getDefaultBuffer();
+                    if (targetBuf == &c.m_ws.getDefaultBuffer()) ensureDefaultHelpPopulated(c.m_ws);
                     if (targetBuf)
                     {
-                        exitSelectionModes(user, win);
-                        ws.commitEditCapture(buf);
-                        saveBufferViewport(buf, win);
+                        exitSelectionModes(c.m_user, c.m_win);
+                        c.m_ws.commitEditCapture(c.m_buf);
+                        saveBufferViewport(c.m_buf, c.m_win);
 
-                        win.setDocument(*targetBuf);
-                        win.m_cursorIndex = std::min(tag->m_byteOffset, targetBuf->m_data.logicalSize());
-                        targetBuf->m_data.moveCursor(win.m_cursorIndex);
-                        finalizeCursorAndScroll(*targetBuf, win);
+                        c.m_win.setDocument(*targetBuf);
+                        c.m_win.m_cursorIndex = std::min(tag->m_byteOffset, targetBuf->m_data.logicalSize());
+                        targetBuf->m_data.moveCursor(c.m_win.m_cursorIndex);
+                        finalizeCursorAndScroll(*targetBuf, c.m_win);
                     }
                 }
-                recordIfRepeatable(user, cmd);
-                return true;
-
-            case Action::ShowSymbolInfo:
-            {
-                const std::string ident{ extractIdentifierFromBuffer(buf, win.m_cursorIndex) };
-                std::vector<SymbolLookupMatch> matches{
-                    ident.empty() ? std::vector<SymbolLookupMatch>{}
-                                  : lookupSymbolDefinitions(ws.symbolIndex(), ident, ws.m_openBuffers, rootDir)
-                };
+                recordIfRepeatable(c.m_user, c.m_cmd);
+            }},
+            { Action::ShowSymbolInfo, [](MenuTagCtx& c) {
+                const std::string ident{ extractIdentifierFromBuffer(c.m_buf, c.m_win.m_cursorIndex) };
+                std::vector<SymbolLookupMatch> matches{};
+                if (!ident.empty()) matches = lookupSymbolDefinitions(c.m_ws.symbolIndex(), ident, c.m_ws.m_openBuffers, c.m_rootDir);
                 openStandardMenu(
-                    compositor, user,
-                    SymbolLookupSource{ ident, rootDir, &ws.symbolIndex(), ws.m_openBuffers, std::move(matches) },
-                    InputMode::Insert, true, scratchPreview);
-                return true;
-            }
+                    c.m_comp, c.m_user,
+                    SymbolLookupSource{ ident, c.m_rootDir, &c.m_ws.symbolIndex(), c.m_ws.m_openBuffers, std::move(matches) },
+                    InputMode::Insert, true, c.m_scratch);
+            }}
+        };
 
-            default:
-                return false;
-        }
+        const auto it{ kHandlers.find(cmd.m_action) };
+        if (it == kHandlers.end()) return false;
+
+        MenuTagCtx ctx{
+            compositor, ws, user, buf, win, cmd, scratchPreview,
+            ws.activeDirectory().empty() ? std::string{ "." } : ws.activeDirectory()
+        };
+        it->second(ctx);
+        return true;
     }
 
     bool executeWindowAndModeCommand(
@@ -1318,355 +1487,162 @@ namespace rogue
         const MultiCommand& cmd,
         bool& running)
     {
-        for (const FocusEntry& entry : kFocusTable)
-        {
-            if (entry.m_action == cmd.m_action)
-            {
-                exitSelectionModes(user, win);
-                if (Window* next{ ws.findWindowInDirection(&win, win.m_x, win.m_y, entry.m_dir) })
+        using Handler = std::function<void(WindowModeCtx&)>;
+        auto splitHandler = [](const SplitDirection dir) -> Handler {
+            return [dir](WindowModeCtx& c) {
+                exitSelectionModes(c.m_user, c.m_win);
+                c.m_ws.splitActiveWindow(dir, c.m_buf);
+                c.m_ws.calculateLayout(0U, 0U, c.m_comp.m_columns, c.m_comp.m_rows);
+                recordIfRepeatable(c.m_user, c.m_cmd);
+            };
+        };
+        auto visualHandler = [](const bool wantLine) -> Handler {
+            return [wantLine](WindowModeCtx& c) {
+                if (c.m_user.m_mode == Mode::MultiCursor) return;
+                if (c.m_user.m_mode == Mode::Visual)
                 {
-                    ws.setActiveWindow(*next);
-                    Buffer& nextBuf{ next->getDocument() };
-                    next->m_cursorIndex = std::min(next->m_cursorIndex, nextBuf.m_data.logicalSize());
-                    nextBuf.m_data.moveCursor(next->m_cursorIndex);
-                }
-                recordIfRepeatable(user, cmd);
-                return true;
-            }
-        }
-
-        switch (cmd.m_action)
-        {
-            case Action::Quit:
-                ws.dismissCompletionPopup();
-                exitSelectionModes(user, win);
-                ws.commitEditCapture(buf);
-                user.m_macros.stopRecording();
-                running = false;
-                return true;
-
-            case Action::WindowSplitVertical:
-            case Action::WindowSplitHorizontal:
-                exitSelectionModes(user, win);
-                ws.splitActiveWindow(
-                    (cmd.m_action == Action::WindowSplitVertical) ? SplitDirection::Vertical : SplitDirection::Horizontal,
-                    buf);
-                ws.calculateLayout(0U, 0U, compositor.m_columns, compositor.m_rows);
-                recordIfRepeatable(user, cmd);
-                return true;
-
-            case Action::WindowClose:
-                exitSelectionModes(user, win);
-                ws.closeWindow(&win);
-                ws.calculateLayout(0U, 0U, compositor.m_columns, compositor.m_rows);
-                recordIfRepeatable(user, cmd);
-                return true;
-
-            case Action::BufferClose:
-                exitSelectionModes(user, win);
-                ws.commitEditCapture(buf);
-                if (compositor.m_graphMenuOpen && compositor.m_graphMenu.m_fileKey == ws.historyKeyFor(buf))
-                {
-                    compositor.closeGraphMenu();
-                }
-                ws.closeBuffer(&buf);
-                recordIfRepeatable(user, cmd);
-                return true;
-
-            case Action::MultiCursorMode:
-                if (user.m_mode != Mode::MultiCursor)
-                {
-                    exitVisualModeIfActive(user, win);
-                    if (win.hasMultipleCursors())
+                    if (c.m_win.m_isVisualLineMode == wantLine)
                     {
-                        const bool hadYank{ win.m_hasPrimaryYank };
-                        std::string yankTxt{ win.m_primaryYankText };
-                        const bool yankLw{ win.m_primaryYankLinewise };
+                        c.m_win.exitVisualMode();
+                        c.m_user.m_mode = Mode::Normal;
+                    }
+                    if (c.m_user.m_mode == Mode::Visual) c.m_win.m_isVisualLineMode = wantLine;
+                    recordIfRepeatable(c.m_user, c.m_cmd);
+                    return;
+                }
+                c.m_win.enterVisualMode(wantLine);
+                c.m_user.m_mode = Mode::Visual;
+                recordIfRepeatable(c.m_user, c.m_cmd);
+            };
+        };
+        auto addCursorHandler = [](WindowModeCtx& c) {
+            applyAddCursorStep(c.m_buf, c.m_win, c.m_cmd.m_action, c.m_cmd.m_count, c.m_user.m_mode);
+            recordIfRepeatable(c.m_user, c.m_cmd);
+        };
 
-                        win.addSecondaryCursor(win.m_cursorIndex, win.m_preferredColumn);
-                        for (SecondaryCursor& sc : win.m_secondaryCursors)
+        static const std::unordered_map<Action, Handler> kHandlers{
+            { Action::FocusWindowLeft,  [](WindowModeCtx& c) { handleFocusDirection(c, Direction::Left); }},
+            { Action::FocusWindowRight, [](WindowModeCtx& c) { handleFocusDirection(c, Direction::Right); }},
+            { Action::FocusWindowUp,    [](WindowModeCtx& c) { handleFocusDirection(c, Direction::Up); }},
+            { Action::FocusWindowDown,  [](WindowModeCtx& c) { handleFocusDirection(c, Direction::Down); }},
+            { Action::Quit, [](WindowModeCtx& c) {
+                c.m_ws.dismissCompletionPopup();
+                exitSelectionModes(c.m_user, c.m_win);
+                c.m_ws.commitEditCapture(c.m_buf);
+                c.m_user.m_macros.stopRecording();
+                c.m_running = false;
+            }},
+            { Action::WindowSplitVertical,   splitHandler(SplitDirection::Vertical) },
+            { Action::WindowSplitHorizontal, splitHandler(SplitDirection::Horizontal) },
+            { Action::WindowClose, [](WindowModeCtx& c) {
+                exitSelectionModes(c.m_user, c.m_win);
+                c.m_ws.closeWindow(&c.m_win);
+                c.m_ws.calculateLayout(0U, 0U, c.m_comp.m_columns, c.m_comp.m_rows);
+                recordIfRepeatable(c.m_user, c.m_cmd);
+            }},
+            { Action::BufferClose, [](WindowModeCtx& c) {
+                exitSelectionModes(c.m_user, c.m_win);
+                c.m_ws.commitEditCapture(c.m_buf);
+                if (c.m_comp.m_graphMenuOpen && c.m_comp.m_graphMenu.m_fileKey == c.m_ws.historyKeyFor(c.m_buf))
+                {
+                    c.m_comp.closeGraphMenu();
+                }
+                c.m_ws.closeBuffer(&c.m_buf);
+                recordIfRepeatable(c.m_user, c.m_cmd);
+            }},
+            { Action::MultiCursorMode, [](WindowModeCtx& c) {
+                if (c.m_user.m_mode != Mode::MultiCursor)
+                {
+                    exitVisualModeIfActive(c.m_user, c.m_win);
+                    if (c.m_win.hasMultipleCursors())
+                    {
+                        const bool hadYank{ c.m_win.m_hasPrimaryYank };
+                        std::string yankTxt{ c.m_win.m_primaryYankText };
+                        const bool yankLw{ c.m_win.m_primaryYankLinewise };
+
+                        c.m_win.addSecondaryCursor(c.m_win.m_cursorIndex, c.m_win.m_preferredColumn);
+                        for (SecondaryCursor& sc : c.m_win.m_secondaryCursors)
                         {
-                            if (sc.m_offset == win.m_cursorIndex)
-                            {
-                                sc.m_hasYank = hadYank;
-                                sc.m_yankText = std::move(yankTxt);
-                                sc.m_yankLinewise = yankLw;
-                                break;
-                            }
+                            if (sc.m_offset != c.m_win.m_cursorIndex) continue;
+                            sc.m_hasYank = hadYank;
+                            sc.m_yankText = std::move(yankTxt);
+                            sc.m_yankLinewise = yankLw;
+                            break;
                         }
                     }
-                    win.m_isMultiCursorMode = true;
-                    user.m_mode = Mode::MultiCursor;
+                    c.m_win.m_isMultiCursorMode = true;
+                    c.m_user.m_mode = Mode::MultiCursor;
                 }
-                recordIfRepeatable(user, cmd);
-                return true;
-
-            case Action::ToggleCursor:
-                if (user.m_mode == Mode::MultiCursor)
+                recordIfRepeatable(c.m_user, c.m_cmd);
+            }},
+            { Action::ToggleCursor, [](WindowModeCtx& c) {
+                if (c.m_user.m_mode == Mode::MultiCursor)
                 {
-                    win.toggleSecondaryCursor(win.m_cursorIndex, win.m_preferredColumn);
-                    finalizeCursorAndScroll(buf, win, false);
+                    c.m_win.toggleSecondaryCursor(c.m_win.m_cursorIndex, c.m_win.m_preferredColumn);
+                    finalizeCursorAndScroll(c.m_buf, c.m_win, false);
+                    recordIfRepeatable(c.m_user, c.m_cmd);
+                    return;
                 }
-                else if (win.hasMultipleCursors())
+                if (c.m_win.hasMultipleCursors())
                 {
-                    SecondaryCursor nextPrimary{ std::move(win.m_secondaryCursors.front()) };
-                    win.m_secondaryCursors.erase(win.m_secondaryCursors.begin());
-                    assignPrimaryCursor(win, nextPrimary);
-                    win.invalidateCursorUndoBatches();
-                    finalizeCursorAndScroll(buf, win, false);
+                    SecondaryCursor nextPrimary{ std::move(c.m_win.m_secondaryCursors.front()) };
+                    c.m_win.m_secondaryCursors.erase(c.m_win.m_secondaryCursors.begin());
+                    assignPrimaryCursor(c.m_win, nextPrimary);
+                    c.m_win.invalidateCursorUndoBatches();
+                    finalizeCursorAndScroll(c.m_buf, c.m_win, false);
                 }
-                recordIfRepeatable(user, cmd);
-                return true;
-
-            case Action::AddCursorLeft:
-            case Action::AddCursorRight:
-            case Action::AddCursorUp:
-            case Action::AddCursorDown:
-                applyAddCursorStep(buf, win, cmd.m_action, cmd.m_count, user.m_mode);
-                recordIfRepeatable(user, cmd);
-                return true;
-
-            case Action::InsertMode:
-            case Action::InsertModeAppend:
-            case Action::InsertModeLineStart:
-            {
-                if (user.m_mode == Mode::MultiCursor) return true;
-                exitVisualModeIfActive(user, win);
-
-                const char tag{
-                    (cmd.m_action == Action::InsertMode) ? 'i'
-                        : ((cmd.m_action == Action::InsertModeAppend) ? 'a' : 'I')
+                recordIfRepeatable(c.m_user, c.m_cmd);
+            }},
+            { Action::AddCursorLeft,       addCursorHandler },
+            { Action::AddCursorRight,      addCursorHandler },
+            { Action::AddCursorUp,         addCursorHandler },
+            { Action::AddCursorDown,       addCursorHandler },
+            { Action::InsertMode,          [](WindowModeCtx& c) { handleInsertModeEntry(c, 'i'); }},
+            { Action::InsertModeAppend,    [](WindowModeCtx& c) { handleInsertModeEntry(c, 'a'); }},
+            { Action::InsertModeLineStart, [](WindowModeCtx& c) { handleInsertModeEntry(c, 'I'); }},
+            { Action::InsertModeNewLine,   handleInsertModeNewLine },
+            { Action::VisualMode,          visualHandler(false) },
+            { Action::VisualLineMode,      visualHandler(true) },
+            { Action::VisualSwapAnchor, [](WindowModeCtx& c) {
+                if (c.m_user.m_mode != Mode::Visual) return;
+                c.m_win.swapVisualAnchors();
+                finalizeCursorAndScroll(c.m_buf, c.m_win);
+                recordIfRepeatable(c.m_user, c.m_cmd);
+            }},
+            { Action::SelectInnerContext, [](WindowModeCtx& c) {
+                if (c.m_user.m_mode != Mode::Visual) return;
+                auto applyRange = [&](size_t& anchor, size_t& cursor) -> bool {
+                    const InnerContextRange r{ resolveInnerContextRange(c.m_buf, cursor, c.m_ws) };
+                    if (r.m_begin >= r.m_end) return false;
+                    anchor = r.m_begin;
+                    size_t endInc{ r.m_end };
+                    if (r.m_linewise && endInc > r.m_begin && c.m_buf.m_data[endInc - 1ULL] == '\n') --endInc;
+                    cursor = (endInc > r.m_begin) ? c.m_buf.m_data.prevCodepointOffset(endInc) : r.m_begin;
+                    return r.m_linewise;
                 };
-                auto applyEntryMotion = [&](size_t& offset) {
-                    if (cmd.m_action == Action::InsertModeAppend) moveRight(buf, offset, 1U);
-                    else if (cmd.m_action == Action::InsertModeLineStart) moveToLineStart(buf, offset);
-                };
 
-                if (!win.hasMultipleCursors())
+                c.m_win.m_isVisualLineMode = applyRange(c.m_win.m_visualAnchor, c.m_win.m_cursorIndex);
+                for (SecondaryCursor& sc : c.m_win.m_secondaryCursors)
                 {
-                    if (cmd.m_action != Action::InsertMode)
-                    {
-                        applyEntryMotion(win.m_cursorIndex);
-                        finalizeCursorAndScroll(buf, win);
-                    }
-                    ws.beginEditCapture(buf, static_cast<uint32_t>(win.m_cursorIndex), { tag });
+                    static_cast<void>(applyRange(sc.m_visualAnchor, sc.m_offset));
                 }
-                else
-                {
-                    auto cursors{ collectActiveCursors(win) };
-                    if (cmd.m_action != Action::InsertMode)
-                    {
-                        for (ActiveCursorState& c : cursors) applyEntryMotion(c.m_offset);
-                        deduplicateActiveCursors(win, cursors);
-                    }
-                    ws.beginMultiCursorEditCapture(buf, buf.m_data.toString(), makeEditSpans(cursors, false), { tag });
-                    storeActiveCursors(win, cursors);
-                    if (cmd.m_action != Action::InsertMode) finalizeCursorAndScroll(buf, win);
-                }
+                finalizeCursorAndScroll(c.m_buf, c.m_win);
+                recordIfRepeatable(c.m_user, c.m_cmd);
+            }},
+            { Action::Escape, handleEscapeAction }
+        };
 
-                user.m_mode = Mode::Insert;
-                recordIfRepeatable(user, cmd);
-                return true;
-            }
+        const auto it{ kHandlers.find(cmd.m_action) };
+        if (it == kHandlers.end()) return false;
 
-            case Action::InsertModeNewLine:
-            {
-                if (user.m_mode == Mode::MultiCursor) return true;
-                exitVisualModeIfActive(user, win);
-
-                if (!win.hasMultipleCursors())
-                {
-                    ws.beginEditCapture(buf, static_cast<uint32_t>(win.m_cursorIndex), { 'A' });
-                    const std::string toInsert{ buildIndentedNewline(buf, win.m_cursorIndex) };
-                    win.m_cursorIndex = findLineEnd(buf.m_data, buf.m_data.logicalSize(), win.m_cursorIndex);
-                    buf.m_data.moveCursor(win.m_cursorIndex);
-                    buf.m_data.insert(toInsert);
-                    win.m_cursorIndex += toInsert.size();
-                    buf.m_data.moveCursor(win.m_cursorIndex);
-                    buf.markModified();
-                }
-                else
-                {
-                    auto cursors{ collectActiveCursors(win) };
-                    std::string beforeText{ buf.m_data.toString() };
-
-                    for (ActiveCursorState& c : cursors)
-                    {
-                        c.m_offset = findLineEnd(beforeText, beforeText.size(), c.m_offset);
-                    }
-                    deduplicateActiveCursors(win, cursors);
-
-                    std::vector<std::string> payloads;
-                    payloads.reserve(cursors.size());
-                    for (const ActiveCursorState& c : cursors)
-                    {
-                        const size_t lineStart{ findLineStart(beforeText, beforeText.size(), c.m_offset) };
-                        size_t indentEnd{ lineStart };
-                        while (indentEnd < c.m_offset && isHorizontalSpace(beforeText[indentEnd])) ++indentEnd;
-                        payloads.push_back("\n" + beforeText.substr(lineStart, indentEnd - lineStart));
-                    }
-
-                    for (size_t idx{ cursors.size() }; idx > 0ULL; --idx)
-                    {
-                        const size_t i{ idx - 1ULL };
-                        buf.m_data.moveCursor(cursors[i].m_offset);
-                        buf.m_data.insert(payloads[i]);
-                    }
-                    buf.markModified();
-
-                    std::vector<CursorEditSpan> spans{};
-                    spans.reserve(cursors.size());
-                    size_t cumulativeInserted{ 0ULL };
-                    for (size_t i{ 0ULL }; i < cursors.size(); ++i)
-                    {
-                        const size_t origPos{ cursors[i].m_offset };
-                        const size_t curBegin{ origPos + cumulativeInserted };
-                        const size_t curEnd{ curBegin + payloads[i].size() };
-                        cursors[i].m_offset = curEnd;
-                        spans.push_back(CursorEditSpan{ origPos, origPos, curBegin, curEnd });
-                        cumulativeInserted += payloads[i].size();
-                    }
-
-                    ws.beginMultiCursorEditCapture(buf, std::move(beforeText), std::move(spans), { 'A' });
-                    storeActiveCursors(win, cursors);
-                    buf.m_data.moveCursor(win.m_cursorIndex);
-                }
-
-                finalizeCursorAndScroll(buf, win);
-                user.m_mode = Mode::Insert;
-                recordIfRepeatable(user, cmd);
-                return true;
-            }
-
-            case Action::VisualMode:
-            case Action::VisualLineMode:
-            {
-                if (user.m_mode == Mode::MultiCursor) return true;
-                const bool wantLine{ cmd.m_action == Action::VisualLineMode };
-                if (user.m_mode == Mode::Visual)
-                {
-                    if (win.m_isVisualLineMode != wantLine) win.m_isVisualLineMode = wantLine;
-                    else { win.exitVisualMode(); user.m_mode = Mode::Normal; }
-                }
-                else
-                {
-                    win.enterVisualMode(wantLine);
-                    user.m_mode = Mode::Visual;
-                }
-                recordIfRepeatable(user, cmd);
-                return true;
-            }
-
-            case Action::VisualSwapAnchor:
-                if (user.m_mode == Mode::Visual)
-                {
-                    win.swapVisualAnchors();
-                    finalizeCursorAndScroll(buf, win);
-                    recordIfRepeatable(user, cmd);
-                }
-                return true;
-
-            case Action::SelectInnerContext:
-                if (user.m_mode == Mode::Visual)
-                {
-                    auto applyRange = [&](size_t& anchor, size_t& cursor) -> bool
-                    {
-                        const InnerContextRange r{ resolveInnerContextRange(buf, cursor, ws) };
-                        if (r.m_begin >= r.m_end) return false;
-                        anchor = r.m_begin;
-                        size_t endInclusive{ r.m_end };
-                        if (r.m_linewise && endInclusive > r.m_begin && buf.m_data[endInclusive - 1ULL] == '\n')
-                        {
-                            --endInclusive;
-                        }
-                        cursor = (endInclusive > r.m_begin) ? buf.m_data.prevCodepointOffset(endInclusive) : r.m_begin;
-                        return r.m_linewise;
-                    };
-
-                    const bool primaryLinewise{ applyRange(win.m_visualAnchor, win.m_cursorIndex) };
-                    for (SecondaryCursor& sc : win.m_secondaryCursors)
-                    {
-                        static_cast<void>(applyRange(sc.m_visualAnchor, sc.m_offset));
-                    }
-                    win.m_isVisualLineMode = primaryLinewise;
-                    finalizeCursorAndScroll(buf, win);
-                    recordIfRepeatable(user, cmd);
-                }
-                return true;
-
-            case Action::Escape:
-                if (user.m_mode == Mode::MultiCursor)
-                {
-                    win.m_isMultiCursorMode = false;
-                    win.snapToFirstCursor();
-                    user.m_mode = Mode::Normal;
-                    win.m_preferredColumn = getCursorVisualColumn(buf, win.m_cursorIndex);
-                    buf.m_data.moveCursor(win.m_cursorIndex);
-                    recordIfRepeatable(user, cmd);
-                    return true;
-                }
-
-                if (user.m_mode == Mode::Visual)
-                {
-                    win.exitVisualMode();
-                    user.m_mode = Mode::Normal;
-                    finalizeCursorAndScroll(buf, win);
-                    recordIfRepeatable(user, cmd);
-                    return true;
-                }
-
-                if (user.m_mode == Mode::Insert)
-                {
-                    if (ws.isCompletionPopupActive())
-                    {
-                        ws.dismissCompletionPopup();
-                        return true;
-                    }
-
-                    const bool singleCursor{ !win.hasMultipleCursors() };
-                    ws.commitEditCapture(buf);
-                    ws.autoSaveBuffer(buf);
-                    if (singleCursor) recordSingleUndoIfTracked(win);
-
-                    stepCursorBackOnLine(buf, win.m_cursorIndex);
-                    for (SecondaryCursor& sc : win.m_secondaryCursors) stepCursorBackOnLine(buf, sc.m_offset);
-                    buf.m_data.moveCursor(win.m_cursorIndex);
-                }
-                else if (user.m_mode == Mode::Normal)
-                {
-                    win.clearSecondaryCursors();
-                }
-
-                if (buf.m_isDirty) ws.highlightBuffer(buf);
-                finalizeCursorAndScroll(buf, win);
-                user.m_mode = Mode::Normal;
-                recordIfRepeatable(user, cmd);
-                return true;
-
-            default:
-                return false;
-        }
+        WindowModeCtx ctx{ compositor, ws, user, buf, win, cmd, running };
+        it->second(ctx);
+        return true;
     }
 
     void executeMutationAndMotionCommand(User& user, Buffer& buf, Window& win, const MultiCommand& cmd, Workspace* ws)
     {
-        if (ws && user.m_mode == Mode::Insert && ws->isCompletionPopupActive())
-        {
-            if (cmd.m_action == Action::MoveDown) { ws->moveCompletionPopupSelection(1); return; }
-            if (cmd.m_action == Action::MoveUp)   { ws->moveCompletionPopupSelection(-1); return; }
-            if (cmd.m_action == Action::InsertNewline || (cmd.m_action == Action::InsertChar && cmd.m_targetChar == U'\t'))
-            {
-                if (!ws->m_pendingEdit.m_active || ws->m_pendingEdit.m_buffer != &buf)
-                {
-                    ws->beginEditCapture(buf, static_cast<uint32_t>(win.m_cursorIndex), { 'i' });
-                }
-                if (ws->acceptCompletionPopup())
-                {
-                    finalizeCursorAndScroll(buf, win);
-                    return;
-                }
-            }
-        }
+        if (handleCompletionPopupKey(user, buf, win, cmd, ws)) return;
 
         bool updatePreferredCol{ true };
         if (tryDispatchMotionForMode(buf, win, user.m_mode, cmd, true, updatePreferredCol))
@@ -1684,261 +1660,150 @@ namespace rogue
             return;
         }
 
-        if (!win.hasMultipleCursors())
-        {
-            auto ensureInsertCapture = [&]()
-            {
-                if (ws && (!ws->m_pendingEdit.m_active || ws->m_pendingEdit.m_buffer != &buf))
-                {
-                    ws->beginEditCapture(buf, static_cast<uint32_t>(win.m_cursorIndex), { 'i' });
-                }
-            };
-
-            switch (cmd.m_action)
-            {
-                case Action::InsertChar:
-                    if (!user.m_input.isInBracketedPaste() && ws && user.m_mode == Mode::Insert &&
-                        cmd.m_targetChar == U'\t' && ws->triggerCompletionPopup(false))
-                    {
-                        return;
-                    }
-
-                    ensureInsertCapture();
-                    if (ws && cmd.m_targetChar >= 32U && cmd.m_targetChar < 127U)
-                    {
-                        ws->appendEditCommand(static_cast<char>(cmd.m_targetChar));
-                    }
-                    insertChar(buf, win.m_cursorIndex, cmd.m_targetChar);
-                    finalizeCursorAndScroll(buf, win);
-
-                    if (ws && user.m_mode == Mode::Insert)
-                    {
-                        if (isCompletionDismissChar(cmd.m_targetChar))
-                        {
-                            ws->dismissCompletionPopup();
-                        }
-                        else
-                        {
-                            const size_t pos{ std::min(win.m_cursorIndex, buf.m_data.logicalSize()) };
-                            const size_t tailLen{ std::min<size_t>(pos, 2ULL) };
-                            char tail[2]{};
-                            for (size_t k{ 0ULL }; k < tailLen; ++k) tail[k] = buf.m_data[pos - tailLen + k];
-                            if (shouldAutoTriggerCompletion(cmd.m_targetChar, std::string_view{ tail, tailLen }, tailLen))
-                            {
-                                ws->triggerCompletionPopup(false);
-                            }
-                            else if (ws->isCompletionPopupActive())
-                            {
-                                ws->dismissCompletionPopup();
-                            }
-                        }
-                    }
-                    break;
-
-                case Action::InsertNewline:
-                {
-                    if (ws && ws->isCompletionPopupActive()) ws->dismissCompletionPopup();
-                    ensureInsertCapture();
-
-                    const std::string toInsert{
-                        buildIndentedNewline(buf, win.m_cursorIndex, win.m_cursorIndex, user.m_input.isInBracketedPaste())
-                    };
-                    if (ws)
-                    {
-                        for (const char ch : toInsert) ws->appendEditCommand(ch);
-                    }
-                    insertTextAtOffset(buf, win.m_cursorIndex, toInsert);
-                    finalizeCursorAndScroll(buf, win);
-                    break;
-                }
-
-                case Action::InsertBackspace:
-                    ensureInsertCapture();
-                    if (ws) ws->appendEditCommand('\b');
-                    deleteBehindCursor(buf, win.m_cursorIndex, 1U);
-                    finalizeCursorAndScroll(buf, win);
-                    if (ws && user.m_mode == Mode::Insert && ws->isCompletionPopupActive()) ws->triggerCompletionPopup(false);
-                    break;
-
-                case Action::InsertDelete:
-                    if (user.m_mode == Mode::Insert)
-                    {
-                        ensureInsertCapture();
-                        deleteAtCursor(buf, win.m_cursorIndex, user.m_mode, cmd.m_count);
-                        finalizeCursorAndScroll(buf, win);
-                        if (ws && ws->isCompletionPopupActive()) ws->triggerCompletionPopup(false);
-                        break;
-                    }
-                    [[fallthrough]];
-
-                case Action::DeleteAtCursor:
-                    runCommittedMutation(buf, win, cmd, ws, [&]() { deleteAtCursor(buf, win.m_cursorIndex, user.m_mode, cmd.m_count); });
-                    break;
-
-                case Action::DeleteBehindCursor:
-                    runCommittedMutation(buf, win, cmd, ws, [&]() { deleteBehindCursor(buf, win.m_cursorIndex, cmd.m_count); });
-                    break;
-
-                case Action::DeleteLine:
-                    runCommittedMutation(buf, win, cmd, ws, [&]() {
-                        if (const std::string removed{ deleteLines(buf, win.m_cursorIndex, cmd.m_count) }; !removed.empty())
-                        {
-                            win.clearPerCursorYanks();
-                            user.yankSpan(removed, true);
-                        }
-                    });
-                    break;
-
-                case Action::YankLine:
-                    if (const std::string yanked{ extractLineSpanAt(buf, win.m_cursorIndex, cmd.m_count) }; !yanked.empty())
-                    {
-                        win.clearPerCursorYanks();
-                        user.yankSpan(yanked, true);
-                    }
-                    if (user.m_mode == Mode::Insert) return;
-                    break;
-
-                case Action::PasteAfter:
-                case Action::PasteBefore:
-                    runCommittedMutation(buf, win, cmd, ws, [&]() {
-                        if (cmd.m_action == Action::PasteAfter)
-                            pasteAfter(buf, win.m_cursorIndex, user.m_yankRegister.m_text, user.m_yankRegister.m_linewise, cmd.m_count);
-                        else
-                            pasteBefore(buf, win.m_cursorIndex, user.m_yankRegister.m_text, user.m_yankRegister.m_linewise, cmd.m_count);
-                    });
-                    break;
-
-                default:
-                    return;
-            }
-
-            recordIfRepeatable(user, cmd);
-            return;
-        }
-
-        // --- Multi-Cursor Mutations (Normal & Insert Modes) ---
-        if (ws && ws->isCompletionPopupActive()) ws->dismissCompletionPopup();
+        const bool multiCursor{ win.hasMultipleCursors() };
+        if (multiCursor && ws && ws->isCompletionPopupActive()) ws->dismissCompletionPopup();
 
         std::vector<ActiveCursorState> cursors{ collectActiveCursors(win) };
         const std::vector<char> mnemonic{ encodeCommandMnemonic(cmd) };
 
-        switch (cmd.m_action)
-        {
-            case Action::InsertChar:
-            {
-                const char32_t ch{ cmd.m_targetChar };
-                const char rec{ (ch >= 32U && ch < 127U) ? static_cast<char>(ch) : '\0' };
-                runMultiInsertMutation(buf, win, ws, cursors, rec, false, [&](ActiveCursorState& c) {
-                    insertChar(buf, c.m_offset, ch, false);
+        using MutationHandler = std::function<bool(MutationCtx&)>;
+        auto deleteAtHandler = [](MutationCtx& c) {
+            runCursorCommit(c.m_buf, c.m_win, c.m_ws, c.m_mnemonic, c.m_cursors, c.m_multiCursor, [&](const size_t i) {
+                deleteAtCursor(c.m_buf, c.m_cursors[i].m_offset, c.m_user.m_mode, c.m_cmd.m_count, false);
+                return true;
+            });
+            return true;
+        };
+        auto pasteHandler = [](const bool after) -> MutationHandler {
+            return [after](MutationCtx& c) {
+                runCursorCommit(c.m_buf, c.m_win, c.m_ws, c.m_mnemonic, c.m_cursors, c.m_multiCursor, [&](const size_t i) {
+                    const bool useCursorYank{ c.m_multiCursor && c.m_cursors[i].m_hasYank };
+                    const std::string& text{ useCursorYank ? c.m_cursors[i].m_yankText : c.m_user.m_yankRegister.m_text };
+                    const bool linewise{ useCursorYank ? c.m_cursors[i].m_yankLinewise : c.m_user.m_yankRegister.m_linewise };
+                    if (text.empty()) return false;
+                    if (after) pasteAfter(c.m_buf, c.m_cursors[i].m_offset, text, linewise, c.m_cmd.m_count, false);
+                    if (!after) pasteBefore(c.m_buf, c.m_cursors[i].m_offset, text, linewise, c.m_cmd.m_count, false);
+                    return true;
                 });
-                break;
-            }
+                return true;
+            };
+        };
 
-            case Action::InsertNewline:
-                runMultiInsertMutation(buf, win, ws, cursors, '\n', false, [&](ActiveCursorState& c) {
-                    const std::string toInsert{
-                        buildIndentedNewline(buf, c.m_offset, c.m_offset, user.m_input.isInBracketedPaste())
-                    };
-                    insertTextAtOffset(buf, c.m_offset, toInsert);
-                });
-                break;
-
-            case Action::InsertBackspace:
-                runMultiInsertMutation(buf, win, ws, cursors, '\b', true, [&](ActiveCursorState& c) {
-                    deleteBehindCursor(buf, c.m_offset, 1U, false);
-                });
-                break;
-
-            case Action::InsertDelete:
-                if (user.m_mode == Mode::Insert)
+        static const std::unordered_map<Action, MutationHandler> kHandlers{
+            { Action::InsertChar, [](MutationCtx& c) {
+                if (!c.m_multiCursor && !c.m_user.m_input.isInBracketedPaste() && c.m_ws &&
+                    c.m_user.m_mode == Mode::Insert && c.m_cmd.m_targetChar == U'\t' &&
+                    c.m_ws->triggerCompletionPopup(false))
                 {
-                    runMultiInsertMutation(buf, win, ws, cursors, '\0', true, [&](ActiveCursorState& c) {
-                        deleteAtCursor(buf, c.m_offset, user.m_mode, cmd.m_count, false);
-                    });
-                    break;
+                    return false;
                 }
-                [[fallthrough]];
 
-            case Action::DeleteAtCursor:
-                runMultiCursorCommit(buf, win, ws, mnemonic, cursors, [&](const size_t i, size_t& floorOffset) {
-                    deleteAtCursor(buf, cursors[i].m_offset, user.m_mode, cmd.m_count, false);
-                    floorOffset = cursors[i].m_offset;
+                const char32_t ch{ c.m_cmd.m_targetChar };
+                const char recBuf[1]{ static_cast<char>(ch) };
+                const std::string_view rec{ (ch >= 32U && ch < 127U) ? std::string_view{ recBuf, 1ULL } : std::string_view{} };
+                runInsertMutation(c.m_buf, c.m_win, c.m_ws, c.m_cursors, c.m_multiCursor, rec, false, [&](ActiveCursorState& cur) {
+                    insertChar(c.m_buf, cur.m_offset, ch, false);
+                });
+
+                if (!c.m_multiCursor && c.m_ws && c.m_user.m_mode == Mode::Insert)
+                {
+                    handlePostInsertCharCompletion(c.m_buf, c.m_win, *c.m_ws, ch);
+                }
+                return true;
+            }},
+            { Action::InsertNewline, [](MutationCtx& c) {
+                if (c.m_ws && c.m_ws->isCompletionPopupActive()) c.m_ws->dismissCompletionPopup();
+                const bool skipIndent{ c.m_user.m_input.isInBracketedPaste() };
+                const std::string singlePayload{
+                    c.m_multiCursor ? std::string{ "\n" } : buildIndentedNewline(c.m_buf, c.m_win.m_cursorIndex, c.m_win.m_cursorIndex, skipIndent)
+                };
+                runInsertMutation(c.m_buf, c.m_win, c.m_ws, c.m_cursors, c.m_multiCursor, singlePayload, false, [&](ActiveCursorState& cur) {
+                    const std::string toInsert{
+                        c.m_multiCursor ? buildIndentedNewline(c.m_buf, cur.m_offset, cur.m_offset, skipIndent) : singlePayload
+                    };
+                    insertTextAtOffset(c.m_buf, cur.m_offset, toInsert);
+                });
+                return true;
+            }},
+            { Action::InsertBackspace, [](MutationCtx& c) {
+                runInsertMutation(c.m_buf, c.m_win, c.m_ws, c.m_cursors, c.m_multiCursor, "\b", true, [&](ActiveCursorState& cur) {
+                    deleteBehindCursor(c.m_buf, cur.m_offset, 1U, false);
+                });
+                if (!c.m_multiCursor && c.m_ws && c.m_user.m_mode == Mode::Insert && c.m_ws->isCompletionPopupActive())
+                {
+                    c.m_ws->triggerCompletionPopup(false);
+                }
+                return true;
+            }},
+            { Action::InsertDelete, [deleteAtHandler](MutationCtx& c) {
+                if (c.m_user.m_mode != Mode::Insert) return deleteAtHandler(c);
+                runInsertMutation(c.m_buf, c.m_win, c.m_ws, c.m_cursors, c.m_multiCursor, {}, true, [&](ActiveCursorState& cur) {
+                    deleteAtCursor(c.m_buf, cur.m_offset, c.m_user.m_mode, c.m_cmd.m_count, false);
+                });
+                if (!c.m_multiCursor && c.m_ws && c.m_ws->isCompletionPopupActive()) c.m_ws->triggerCompletionPopup(false);
+                return true;
+            }},
+            { Action::DeleteAtCursor, deleteAtHandler },
+            { Action::DeleteBehindCursor, [](MutationCtx& c) {
+                runCursorCommit(c.m_buf, c.m_win, c.m_ws, c.m_mnemonic, c.m_cursors, c.m_multiCursor, [&](const size_t i) {
+                    deleteBehindCursor(c.m_buf, c.m_cursors[i].m_offset, c.m_cmd.m_count, false);
                     return true;
                 });
-                break;
+                return true;
+            }},
+            { Action::DeleteLine, [](MutationCtx& c) {
+                const size_t totalBytes{ c.m_buf.m_data.logicalSize() };
+                if (totalBytes == 0ULL) return true;
 
-            case Action::DeleteBehindCursor:
-                runMultiCursorCommit(buf, win, ws, mnemonic, cursors, [&](const size_t i, size_t& floorOffset) {
-                    deleteBehindCursor(buf, cursors[i].m_offset, cmd.m_count, false);
-                    floorOffset = cursors[i].m_offset;
-                    return true;
-                });
-                break;
-
-            case Action::DeleteLine:
-            {
-                const size_t totalBytes{ buf.m_data.logicalSize() };
-                if (totalBytes == 0ULL) break;
-
-                std::vector<size_t> startLines(cursors.size());
+                std::vector<size_t> startLines(c.m_cursors.size());
                 size_t scanPos{ 0ULL };
                 size_t currentLine{ 0ULL };
-                for (size_t i{ 0ULL }; i < cursors.size(); ++i)
+                for (size_t i{ 0ULL }; i < c.m_cursors.size(); ++i)
                 {
-                    for (const size_t target{ std::min(cursors[i].m_offset, totalBytes) }; scanPos < target; ++scanPos)
+                    for (const size_t target{ std::min(c.m_cursors[i].m_offset, totalBytes) }; scanPos < target; ++scanPos)
                     {
-                        if (buf.m_data[scanPos] == '\n') ++currentLine;
+                        currentLine += static_cast<size_t>(c.m_buf.m_data[scanPos] == '\n');
                     }
                     startLines[i] = currentLine;
-                    storeCursorYank(user, win, cursors[i], extractLineSpanAt(buf, cursors[i].m_offset, cmd.m_count), true, true);
+                    storeCursorYank(c.m_user, c.m_win, c.m_cursors[i], extractLineSpanAt(c.m_buf, c.m_cursors[i].m_offset, c.m_cmd.m_count), true, c.m_multiCursor);
                 }
 
                 size_t lowestDeletedLine{ SIZE_MAX };
                 size_t lastLandingOffset{ 0ULL };
-                runMultiCursorCommit(buf, win, ws, mnemonic, cursors, [&](const size_t i, size_t& floorOffset) {
+                runCursorCommit(c.m_buf, c.m_win, c.m_ws, c.m_mnemonic, c.m_cursors, c.m_multiCursor, [&](const size_t i) {
                     if (startLines[i] >= lowestDeletedLine)
                     {
-                        cursors[i].m_offset = std::min(lastLandingOffset, buf.m_data.logicalSize());
+                        c.m_cursors[i].m_offset = std::min(lastLandingOffset, c.m_buf.m_data.logicalSize());
                         return false;
                     }
-                    const uint32_t maxLines{ static_cast<uint32_t>(std::min<size_t>(cmd.m_count, lowestDeletedLine - startLines[i])) };
-                    deleteLines(buf, cursors[i].m_offset, maxLines, false);
+                    const uint32_t maxLines{
+                        static_cast<uint32_t>(std::min<size_t>(c.m_cmd.m_count, lowestDeletedLine - startLines[i]))
+                    };
+                    deleteLines(c.m_buf, c.m_cursors[i].m_offset, maxLines, false);
                     lowestDeletedLine = startLines[i];
-                    lastLandingOffset = cursors[i].m_offset;
-                    floorOffset = cursors[i].m_offset;
+                    lastLandingOffset = c.m_cursors[i].m_offset;
                     return true;
                 });
-                break;
-            }
-
-            case Action::YankLine:
-                if (buf.m_data.logicalSize() == 0ULL) return;
-                for (ActiveCursorState& c : cursors)
+                return true;
+            }},
+            { Action::YankLine, [](MutationCtx& c) {
+                if (c.m_buf.m_data.logicalSize() == 0ULL) return false;
+                for (ActiveCursorState& cur : c.m_cursors)
                 {
-                    storeCursorYank(user, win, c, extractLineSpanAt(buf, c.m_offset, cmd.m_count), true, true);
+                    storeCursorYank(c.m_user, c.m_win, cur, extractLineSpanAt(c.m_buf, cur.m_offset, c.m_cmd.m_count), true, c.m_multiCursor);
                 }
-                storeActiveCursors(win, cursors);
-                if (user.m_mode == Mode::Insert) return;
-                break;
+                if (c.m_multiCursor) storeActiveCursors(c.m_win, c.m_cursors);
+                return c.m_user.m_mode != Mode::Insert;
+            }},
+            { Action::PasteAfter,  pasteHandler(true) },
+            { Action::PasteBefore, pasteHandler(false) }
+        };
 
-            case Action::PasteAfter:
-            case Action::PasteBefore:
-                runMultiCursorCommit(buf, win, ws, mnemonic, cursors, [&](const size_t i, size_t& floorOffset) {
-                    const std::string& text{ cursors[i].m_hasYank ? cursors[i].m_yankText : user.m_yankRegister.m_text };
-                    const bool linewise{ cursors[i].m_hasYank ? cursors[i].m_yankLinewise : user.m_yankRegister.m_linewise };
-                    if (text.empty()) return false;
-                    floorOffset = cursors[i].m_offset;
-                    if (cmd.m_action == Action::PasteAfter) pasteAfter(buf, cursors[i].m_offset, text, linewise, cmd.m_count, false);
-                    else pasteBefore(buf, cursors[i].m_offset, text, linewise, cmd.m_count, false);
-                    return true;
-                });
-                break;
+        const auto it{ kHandlers.find(cmd.m_action) };
+        if (it == kHandlers.end()) return;
 
-            default:
-                return;
-        }
-
-        recordIfRepeatable(user, cmd);
+        MutationCtx ctx{ user, buf, win, cmd, ws, multiCursor, cursors, mnemonic };
+        if (it->second(ctx)) recordIfRepeatable(user, cmd);
     }
 
     void executeEditorCommand(Compositor& compositor, const MultiCommand& cmd, bool& running, Buffer& scratchPreview)

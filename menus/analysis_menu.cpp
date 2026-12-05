@@ -264,6 +264,24 @@ namespace rogue
             const std::string_view folderPrefix,
             const FolderSummaryStats& stats)
         {
+            // Collect functions and physical line totals within scope
+            struct FnEntry
+            {
+                std::string_view m_file;
+                const FunctionMetrics* m_fn;
+            };
+            std::vector<FnEntry> fns{};
+            size_t totalPhysicalLines{ 0ULL };
+            for (const FileAnalysisResult& f : repo.m_files)
+            {
+                if (!folderPrefix.empty() && !f.m_filePath.starts_with(folderPrefix)) continue;
+                totalPhysicalLines += f.m_totalLines;
+                for (const FunctionMetrics& fn : f.m_functions)
+                {
+                    fns.push_back(FnEntry{ f.m_filePath, &fn });
+                }
+            }
+
             std::string out{};
             out += std::string{ heading } + "\n";
             out += std::string(heading.size(), '=') + "\n\n";
@@ -281,26 +299,11 @@ namespace rogue
             out += std::string{ "  Duplication:    " } + dupBuf + "\n\n";
 
             out += "Lines\n";
-            out += "  Code:           " + std::to_string(stats.m_codeLines) + "\n";
-            out += "  Comments:       " + std::to_string(stats.m_commentLines) + "\n";
+            out += "  Total:          " + std::to_string(totalPhysicalLines) + " (all physical lines)\n";
+            out += "  Code:           " + std::to_string(stats.m_codeLines) + " (excl. blank, comment-only, style-only)\n";
+            out += "  Comments:       " + std::to_string(stats.m_commentLines) + " (comment-only + inline comments)\n";
             out += "  Blank:          " + std::to_string(stats.m_blankLines) + "\n";
-            out += "  Style-only:     " + std::to_string(stats.m_styleLines) + "\n\n";
-
-            // Top complex functions within scope
-            struct FnEntry
-            {
-                std::string_view m_file;
-                const FunctionMetrics* m_fn;
-            };
-            std::vector<FnEntry> fns{};
-            for (const FileAnalysisResult& f : repo.m_files)
-            {
-                if (!folderPrefix.empty() && !f.m_filePath.starts_with(folderPrefix)) continue;
-                for (const FunctionMetrics& fn : f.m_functions)
-                {
-                    fns.push_back(FnEntry{ f.m_filePath, &fn });
-                }
-            }
+            out += "  Style-only:     " + std::to_string(stats.m_styleLines) + " (braces/punctuation only)\n\n";
 
             std::sort(fns.begin(), fns.end(), [](const FnEntry& a, const FnEntry& b) noexcept
             {
@@ -322,23 +325,25 @@ namespace rogue
             return out;
         }
 
-        [[nodiscard]] std::string buildFileSummaryText(const FileAnalysisResult& file)
+     	[[nodiscard]] std::string buildFileSummaryText(const FileAnalysisResult& file)
         {
             std::string out{};
             out += "File: " + file.m_filePath + "\n";
             out += std::string(6ULL + file.m_filePath.size(), '=') + "\n\n";
 
-            out += "  Total Lines:    " + std::to_string(file.m_totalLines)
-                 + " (Code " + std::to_string(file.m_codeLines)
-                 + ", Comment " + std::to_string(file.m_commentLines)
-                 + ", Blank " + std::to_string(file.m_blankLines)
-                 + ", Style " + std::to_string(file.m_styleOnlyLines) + ")\n";
             out += "  Statements:     " + std::to_string(file.m_logicalStatements) + "\n";
             out += "  Complexity:     " + std::to_string(file.m_totalComplexity) + "\n";
             out += "  Max Call Depth: " + formatCallDepth(fileMaxCallDepth(file)) + "\n";
             out += "  Duplication:    " + formatPercent(file.duplicationRatio())
                  + " (" + std::to_string(file.m_duplicatedAstTokens)
-                 + " / " + std::to_string(file.m_totalAstTokens) + " tokens)\n\n";
+                 + " / " + std::to_string(file.m_totalAstTokens) + " AST tokens)\n\n";
+
+            out += "Lines\n";
+            out += "  Total:          " + std::to_string(file.m_totalLines) + " (all physical lines)\n";
+            out += "  Code:           " + std::to_string(file.m_codeLines) + " (excl. blank, comment-only, style-only)\n";
+            out += "  Comments:       " + std::to_string(file.m_commentLines) + " (comment-only + inline comments)\n";
+            out += "  Blank:          " + std::to_string(file.m_blankLines) + "\n";
+            out += "  Style-only:     " + std::to_string(file.m_styleOnlyLines) + " (braces/punctuation only)\n\n";
 
             if (file.m_functions.empty())
             {
@@ -358,36 +363,36 @@ namespace rogue
             return out;
         }
 
-        [[nodiscard]] std::string loadFileSourceText(
-         Workspace& ws,
-         const std::string_view fullPath,
-         const std::string_view relPath)
-     {
-         if (Buffer* openBuf{ ws.findBufferByPath(fullPath) }) return openBuf->m_data.toString();
-         if (relPath != fullPath)
-         {
-             if (Buffer* openBuf{ ws.findBufferByPath(relPath) }) return openBuf->m_data.toString();
-         }
-
-         auto readDisk = [](const std::string_view path) -> std::string
-         {
-             std::ifstream in{ std::string{ path }, std::ios::binary | std::ios::ate };
-             if (!in.is_open()) return {};
-
-             const std::streampos endPos{ in.tellg() };
-             if (endPos <= 0) return {};
-
-             std::string text(static_cast<size_t>(endPos), '\0');
-             in.seekg(0, std::ios::beg);
-             in.read(text.data(), static_cast<std::streamsize>(text.size()));
-             text.resize(static_cast<size_t>(in.gcount()));
-             std::erase(text, '\r');
-             return text;
-         };
-
-         if (std::string text{ readDisk(fullPath) }; !text.empty()) return text;
-         return (relPath != fullPath) ? readDisk(relPath) : std::string{};
-     }
+	    [[nodiscard]] std::string loadFileSourceText(
+	        Workspace& ws,
+	        const std::string_view fullPath,
+	        const std::string_view relPath)
+	    {
+	        if (Buffer* openBuf{ ws.findBufferByPath(fullPath) }) return openBuf->m_data.toString();
+	        if (relPath != fullPath)
+	        {
+	            if (Buffer* openBuf{ ws.findBufferByPath(relPath) }) return openBuf->m_data.toString();
+	        }
+	
+	        auto readDisk = [](const std::string_view path) -> std::string
+	        {
+	            std::ifstream in{ std::string{ path }, std::ios::binary | std::ios::ate };
+	            if (!in.is_open()) return {};
+	
+	            const std::streampos endPos{ in.tellg() };
+	            if (endPos <= 0) return {};
+	
+	            std::string text(static_cast<size_t>(endPos), '\0');
+	            in.seekg(0, std::ios::beg);
+	            in.read(text.data(), static_cast<std::streamsize>(text.size()));
+	            text.resize(static_cast<size_t>(in.gcount()));
+	            std::erase(text, '\r');
+	            return text;
+	        };
+	
+	        if (std::string text{ readDisk(fullPath) }; !text.empty()) return text;
+	        return (relPath != fullPath) ? readDisk(relPath) : std::string{};
+		}
 
         void renderHighlightedFunctionPreview(
             Workspace& ws,

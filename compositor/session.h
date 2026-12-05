@@ -99,8 +99,8 @@ namespace rogue
     {
     public:
     	bool m_swapCapsEsc{ false };
-        static constexpr const char* kDefaultFileName{ "spectre.conf" };
-        static constexpr const char* kDefaultHistoryFileName{ "spectre.hist" };
+        static constexpr const char* kDefaultFileName{ ".spectre/spectre.conf" };
+        static constexpr const char* kDefaultHistoryFileName{ ".spectre/spectre.hist" };
         static constexpr std::chrono::seconds kAutosaveInterval{ 60 };
 
         explicit Session(

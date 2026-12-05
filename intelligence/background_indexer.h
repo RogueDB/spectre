@@ -20,7 +20,7 @@
 
 namespace rogue
 {
-    inline constexpr std::string_view kDefaultIndexFileName{ "spectre.index" };
+    inline constexpr std::string_view kDefaultIndexFileName{ ".spectre/spectre.index" };
 
     using FileEnumerator = std::function<std::vector<std::string>(const std::filesystem::path&)>;
 
