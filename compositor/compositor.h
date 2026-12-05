@@ -1,12 +1,17 @@
 #ifndef COMPOSITOR_H
 #define COMPOSITOR_H
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -39,7 +44,7 @@ namespace rogue
         Compositor& operator=(const Compositor&) = delete;
         Compositor(Compositor&&) = delete;
         Compositor& operator=(Compositor&&) = delete;
-        ~Compositor() = default;
+        ~Compositor();
 
         // --- Owned State Accessors ---
         [[nodiscard]] Workspace& getActiveWorkspace() noexcept
@@ -88,7 +93,7 @@ namespace rogue
 
         RepoAnalysisState m_repoAnalysis{};
         CodeAnalysisViewState m_analysisMenuState{};
-        
+
         ViewBuffer m_physicalFront{};
         ViewBuffer m_physicalBack{};
         std::string m_renderBuffer{};
@@ -101,7 +106,7 @@ namespace rogue
         void resize(uint32_t newRows, uint32_t newColumns);
         void clear(uint32_t backgroundColor);
         void compositeAndPresent();
-        
+
         using LanguageResolver = std::function<const TSLanguage*(std::string_view)>;
 
         [[nodiscard]] RepoAnalysisState& getRepoAnalysis() noexcept { return m_repoAnalysis; }
@@ -111,8 +116,29 @@ namespace rogue
         bool refreshRepoAnalysis();
         bool refreshRepoAnalysis(const LanguageResolver& resolveLanguage);
 
+        void startAsyncRepoAnalysis();
+        void startAsyncRepoAnalysis(LanguageResolver resolveLanguage);
+        bool pollAsyncRepoAnalysis();
+        void stopAsyncRepoAnalysis();
+        [[nodiscard]] bool isRepoAnalysisRunning() const noexcept
+        {
+            return m_analysisRunning.load(std::memory_order_acquire);
+        }
+
     private:
+        struct PendingAnalysisResult
+        {
+            std::string m_rootDir{};
+            RepoAnalysisResult m_result{};
+        };
+
         void flushToTerminal();
+
+        std::thread m_analysisThread{};
+        std::atomic<bool> m_analysisRunning{ false };
+        std::atomic<bool> m_analysisCancel{ false };
+        std::mutex m_analysisMutex{};
+        std::optional<PendingAnalysisResult> m_completedAnalysis{};
     };
 }
 

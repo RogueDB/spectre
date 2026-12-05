@@ -123,7 +123,7 @@ int main(int argc, char* argv[])
         }
     }
 
-    compositor.refreshRepoAnalysis();
+    compositor.startAsyncRepoAnalysis();
 
     if (!loadResult.m_warnings.empty())
     {
@@ -160,6 +160,7 @@ int main(int argc, char* argv[])
             (!needsRender &&
              !compositor.getUser().m_input.isInBracketedPaste() &&
              !compositor.getRepoAnalysis().m_dirty &&
+             !compositor.isRepoAnalysisRunning() &&
              !(compositor.getActiveWorkspace().getLease().canAgentEdit() && compositor.getActiveWorkspace().getAgent()))
                 ? 250
                 : 16
@@ -296,13 +297,19 @@ int main(int argc, char* argv[])
 
         if (!compositor.getUser().m_input.isInBracketedPaste())
         {
-            if (bytesRead == 0ULL && compositor.getRepoAnalysis().m_dirty)
+            if (compositor.pollAsyncRepoAnalysis())
+            {
+                needsRender = true;
+            }
+
+            if (bytesRead == 0ULL &&
+                compositor.getRepoAnalysis().m_dirty &&
+                !compositor.isRepoAnalysisRunning())
             {
                 const auto now{ std::chrono::steady_clock::now() };
                 if ((now - lastInputTime) >= kAnalysisIdleDelay)
                 {
-                    compositor.refreshRepoAnalysis();
-                    needsRender = true;
+                    compositor.startAsyncRepoAnalysis();
                 }
             }
 

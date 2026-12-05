@@ -1,6 +1,7 @@
 #include "compositor/compositor.h"
 #include <cerrno>
 #include <fstream>
+#include <unordered_map>
 #include <unordered_set>
 
 #if defined(__AVX2__)
@@ -33,8 +34,9 @@ namespace rogue
     {
         [[nodiscard]] bool shouldSkipAnalysisDir(const std::string_view name) noexcept
         {
-            return name == ".git" || name == ".jj" || name == "node_modules" ||
-                   name == "build" || name == "out" || name.starts_with("bazel-");
+            return name == ".git" || name == ".jj" || name == ".spectre" ||
+                   name == "node_modules" || name == "build" || name == "out" ||
+                   name.starts_with("bazel-");
         }
 
         [[nodiscard]] bool readFileNormalized(const std::filesystem::path& path, std::string& out)
@@ -55,6 +57,22 @@ namespace rogue
             std::erase(out, '\r');
             return true;
         }
+
+        [[nodiscard]] FileAnalysisResult analyzeSourceWithParser(
+            TSParser* parser,
+            const std::string_view filePath,
+            const std::string_view source,
+            const TSLanguage* language,
+            const AnalysisConfig& config)
+        {
+            if (!parser || !language) return FileAnalysisResult{ std::string{ filePath } };
+            ts_parser_set_language(parser, language);
+            TSTree* tree{ ts_parser_parse_string(parser, nullptr, source.data(), static_cast<uint32_t>(source.size())) };
+            FileAnalysisResult result{ analyzeSyntaxTree(filePath, source, tree, config) };
+            if (tree) ts_tree_delete(tree);
+            return result;
+        }
+
         [[nodiscard]] inline char32_t sanitizeTerminalCodepoint(const char32_t cp) noexcept
         {
             // Replace C0 controls (0x00..0x1F), DEL (0x7F), C1 controls (0x80..0x9F), surrogates, & out-of-range
@@ -235,7 +253,150 @@ namespace rogue
             }
         }
     } // namespace
-    
+
+    Compositor::~Compositor()
+    {
+        stopAsyncRepoAnalysis();
+    }
+
+    void Compositor::stopAsyncRepoAnalysis()
+    {
+        m_analysisCancel.store(true, std::memory_order_release);
+        if (m_analysisThread.joinable())
+        {
+            m_analysisThread.join();
+        }
+        m_analysisRunning.store(false, std::memory_order_release);
+    }
+
+    void Compositor::startAsyncRepoAnalysis()
+    {
+        startAsyncRepoAnalysis(Workspace::resolveTreeSitterLanguageForPath);
+    }
+
+    void Compositor::startAsyncRepoAnalysis(LanguageResolver resolveLanguage)
+    {
+        if (!resolveLanguage || m_workspaces.empty()) return;
+        if (m_analysisRunning.load(std::memory_order_acquire)) return;
+
+        if (m_analysisThread.joinable())
+        {
+            m_analysisThread.join();
+        }
+
+        const std::string rootDir{ getActiveWorkspace().activeDirectory() };
+        if (rootDir.empty()) return;
+
+        // Snapshot open buffers on the main thread so the worker never touches live GapBuffers
+        std::unordered_map<std::string, std::string> openSnapshots{};
+        for (const auto& wsPtr : m_workspaces)
+        {
+            if (!wsPtr) continue;
+            for (const Buffer* buf : wsPtr->m_openBuffers)
+            {
+                if (!buf || buf->m_filePath.empty()) continue;
+                const std::string key{ normalizeRelativePath(buf->m_filePath, rootDir) };
+                if (!key.empty()) openSnapshots.emplace(key, buf->m_data.toString());
+            }
+        }
+
+        const AnalysisConfig configCopy{ m_repoAnalysis.m_config };
+        m_repoAnalysis.m_dirty = false;
+        m_analysisCancel.store(false, std::memory_order_release);
+        m_analysisRunning.store(true, std::memory_order_release);
+
+        m_analysisThread = std::thread(
+            [this,
+             rootDir,
+             configCopy,
+             resolver = std::move(resolveLanguage),
+             snapshots = std::move(openSnapshots)]()
+            {
+                std::vector<FileAnalysisResult> fileResults{};
+                std::unordered_set<std::string> analyzedKeys{};
+                TSParser* parser{ ts_parser_new() };
+
+                std::error_code ec{};
+                const std::filesystem::path rootPath{ rootDir };
+                if (std::filesystem::exists(rootPath, ec) && !ec)
+                {
+                    std::filesystem::recursive_directory_iterator it{
+                        rootPath,
+                        std::filesystem::directory_options::skip_permission_denied,
+                        ec
+                    };
+                    const std::filesystem::recursive_directory_iterator end{};
+
+                    for (; !ec && it != end && !m_analysisCancel.load(std::memory_order_acquire); it.increment(ec))
+                    {
+                        const std::filesystem::path entryPath{ it->path() };
+                        if (it->is_directory(ec))
+                        {
+                            if (shouldSkipAnalysisDir(entryPath.filename().string()))
+                            {
+                                it.disable_recursion_pending();
+                            }
+                            continue;
+                        }
+                        if (!it->is_regular_file(ec)) continue;
+
+                        const std::string key{ normalizeRelativePath(entryPath.string(), rootDir) };
+                        if (key.empty() || !analyzedKeys.insert(key).second) continue;
+
+                        const TSLanguage* lang{ resolver(key) };
+                        if (!lang) continue;
+
+                        if (const auto openIt{ snapshots.find(key) }; openIt != snapshots.end())
+                        {
+                            fileResults.push_back(analyzeSourceWithParser(parser, key, openIt->second, lang, configCopy));
+                        }
+                        else
+                        {
+                            std::string diskText{};
+                            if (readFileNormalized(entryPath, diskText))
+                            {
+                                fileResults.push_back(analyzeSourceWithParser(parser, key, diskText, lang, configCopy));
+                            }
+                        }
+                    }
+                }
+
+                for (const auto& [key, text] : snapshots)
+                {
+                    if (m_analysisCancel.load(std::memory_order_acquire)) break;
+                    if (!analyzedKeys.insert(key).second) continue;
+                    const TSLanguage* lang{ resolver(key) };
+                    if (!lang) continue;
+                    fileResults.push_back(analyzeSourceWithParser(parser, key, text, lang, configCopy));
+                }
+
+                if (parser) ts_parser_delete(parser);
+
+                if (!m_analysisCancel.load(std::memory_order_acquire))
+                {
+                    RepoAnalysisResult aggregated{ aggregateRepoAnalysis(std::move(fileResults), configCopy) };
+                    std::lock_guard lock{ m_analysisMutex };
+                    m_completedAnalysis = PendingAnalysisResult{ rootDir, std::move(aggregated) };
+                }
+
+                m_analysisRunning.store(false, std::memory_order_release);
+            });
+    }
+
+    bool Compositor::pollAsyncRepoAnalysis()
+    {
+        std::optional<PendingAnalysisResult> ready{};
+        {
+            std::lock_guard lock{ m_analysisMutex };
+            if (!m_completedAnalysis.has_value()) return false;
+            ready = std::move(m_completedAnalysis);
+            m_completedAnalysis.reset();
+        }
+
+        m_repoAnalysis.setResult(ready->m_rootDir, std::move(ready->m_result));
+        return true;
+    }
+
     bool Compositor::refreshRepoAnalysis()
     {
         return refreshRepoAnalysis(Workspace::resolveTreeSitterLanguageForPath);
@@ -264,6 +425,7 @@ namespace rogue
 
         std::vector<FileAnalysisResult> fileResults{};
         std::unordered_set<std::string> analyzedKeys{};
+        TSParser* parser{ ts_parser_new() };
 
         std::error_code ec{};
         const std::filesystem::path rootPath{ rootDir };
@@ -298,14 +460,14 @@ namespace rogue
                 if (const auto openIt{ openByKey.find(key) }; openIt != openByKey.end())
                 {
                     const std::string text{ openIt->second->m_data.toString() };
-                    fileResults.push_back(analyzeSource(key, text, lang, m_repoAnalysis.m_config));
+                    fileResults.push_back(analyzeSourceWithParser(parser, key, text, lang, m_repoAnalysis.m_config));
                 }
                 else
                 {
                     std::string diskText{};
                     if (readFileNormalized(entryPath, diskText))
                     {
-                        fileResults.push_back(analyzeSource(key, diskText, lang, m_repoAnalysis.m_config));
+                        fileResults.push_back(analyzeSourceWithParser(parser, key, diskText, lang, m_repoAnalysis.m_config));
                     }
                 }
             }
@@ -318,8 +480,10 @@ namespace rogue
             const TSLanguage* lang{ resolveLanguage(key) };
             if (!lang) continue;
             const std::string text{ buf->m_data.toString() };
-            fileResults.push_back(analyzeSource(key, text, lang, m_repoAnalysis.m_config));
+            fileResults.push_back(analyzeSourceWithParser(parser, key, text, lang, m_repoAnalysis.m_config));
         }
+
+        if (parser) ts_parser_delete(parser);
 
         m_repoAnalysis.setResult(rootDir, aggregateRepoAnalysis(std::move(fileResults), m_repoAnalysis.m_config));
         return true;
@@ -341,7 +505,7 @@ namespace rogue
         return ws;
     }
 
-	bool Compositor::setActiveWorkspace(const size_t index) noexcept
+    bool Compositor::setActiveWorkspace(const size_t index) noexcept
     {
         if (index >= m_workspaces.size()) return false;
         if (index == m_activeWorkspaceIndex) return true;
