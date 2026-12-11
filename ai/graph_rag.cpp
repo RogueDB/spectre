@@ -6,912 +6,517 @@
 #include <unordered_set>
 #include <utility>
 
-#include "ai/llm_client.h"
+#include "indexing/symbol_extractor.h"
 
 namespace rogue
 {
-    bool isAstFunctionNodeKind(const std::string_view kind) noexcept
-    {
-        return kind == "function_definition" ||
-               kind == "method_definition" ||
-               kind == "method_declaration" ||
-               kind == "function_declaration" ||
-               kind == "function_item" ||
-               kind == "constructor_declaration" ||
-               kind == "destructor_declaration";
-    }
-
-    bool isAstClassNodeKind(const std::string_view kind) noexcept
-    {
-        return kind == "class_specifier" ||
-               kind == "struct_specifier" ||
-               kind == "class_declaration" ||
-               kind == "struct_declaration" ||
-               kind == "interface_declaration" ||
-               kind == "struct_item" ||
-               kind == "trait_item" ||
-               kind == "impl_item" ||
-               kind == "class_definition" ||
-               kind == "type_spec";
-    }
-
-    bool isAstBodyNodeKind(const std::string_view kind) noexcept
-    {
-        return kind == "compound_statement" ||
-               kind == "block" ||
-               kind == "statement_block" ||
-               kind == "function_body" ||
-               kind == "field_declaration_list" ||
-               kind == "declaration_list" ||
-               kind == "class_body" ||
-               kind == "body";
-    }
-
-    bool isAstMemberOrTopLevelDeclKind(const std::string_view kind) noexcept
-    {
-        return kind == "field_declaration" ||
-               kind == "declaration" ||
-               kind == "variable_declaration" ||
-               kind == "lexical_declaration" ||
-               kind == "const_item" ||
-               kind == "static_item" ||
-               kind == "field_definition" ||
-               kind == "property_declaration" ||
-               kind == "type_definition" ||
-               kind == "alias_declaration" ||
-               kind == "using_declaration" ||
-               kind == "enum_specifier" ||
-               kind == "enum_declaration" ||
-               kind == "enum_item" ||
-               kind == "var_declaration" ||
-               kind == "const_declaration";
-    }
-
-    bool isAstCallNodeKind(const std::string_view kind) noexcept
-    {
-        return kind == "call_expression" ||
-               kind == "call" ||
-               kind == "method_invocation" ||
-               kind == "invocation_expression";
-    }
-
-    bool isAstScopeWrapperKind(const std::string_view kind) noexcept
-    {
-        return kind == "namespace_definition" ||
-               kind == "declaration_list" ||
-               kind == "export_statement" ||
-               kind == "linkage_specification" ||
-               kind == "template_declaration";
-    }
-
-    uint32_t computeLineNumberAtOffset(const std::string_view source, const size_t byteOffset) noexcept
-    {
-        const size_t limit{ std::min(byteOffset, source.size()) };
-        uint32_t line{ 1U };
-        for (size_t i{ 0ULL }; i < limit; ++i)
-        {
-            if (source[i] == '\n') ++line;
-        }
-        return line;
-    }
-
-    std::string_view sliceNodeText(const std::string_view source, const TSNode node) noexcept
-    {
-        if (ts_node_is_null(node)) return {};
-        const uint32_t start{ ts_node_start_byte(node) };
-        const uint32_t end{ ts_node_end_byte(node) };
-        if (start >= source.size() || end <= start) return {};
-        return source.substr(start, std::min<size_t>(end, source.size()) - start);
-    }
-
-    std::string_view trimContextWhitespace(std::string_view sv) noexcept
-    {
-        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
-        {
-            sv.remove_prefix(1ULL);
-        }
-        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
-        {
-            sv.remove_suffix(1ULL);
-        }
-        return sv;
-    }
-
-    static std::string extractIdentifierRecursive(const std::string_view source, const TSNode node)
-    {
-        if (ts_node_is_null(node)) return {};
-
-        const std::string_view kind{ ts_node_type(node) };
-        if (kind == "identifier" ||
-            kind == "type_identifier" ||
-            kind == "field_identifier" ||
-            kind == "namespace_identifier" ||
-            kind == "destructor_name" ||
-            kind == "operator_name")
-        {
-            return std::string{ sliceNodeText(source, node) };
-        }
-
-        if (kind == "qualified_identifier" || kind == "scoped_identifier")
-        {
-            const TSNode nameField{ ts_node_child_by_field_name(node, "name", 4U) };
-            if (!ts_node_is_null(nameField))
-            {
-                return extractIdentifierRecursive(source, nameField);
-            }
-        }
-
-        if (kind == "field_expression" || kind == "member_expression" || kind == "attribute")
-        {
-            const TSNode fieldNode{ ts_node_child_by_field_name(node, "field", 5U) };
-            if (!ts_node_is_null(fieldNode))
-            {
-                return extractIdentifierRecursive(source, fieldNode);
-            }
-            const TSNode propNode{ ts_node_child_by_field_name(node, "property", 8U) };
-            if (!ts_node_is_null(propNode))
-            {
-                return extractIdentifierRecursive(source, propNode);
-            }
-            const TSNode attrNode{ ts_node_child_by_field_name(node, "attribute", 9U) };
-            if (!ts_node_is_null(attrNode))
-            {
-                return extractIdentifierRecursive(source, attrNode);
-            }
-        }
-
-        const TSNode declField{ ts_node_child_by_field_name(node, "declarator", 10U) };
-        if (!ts_node_is_null(declField))
-        {
-            std::string found{ extractIdentifierRecursive(source, declField) };
-            if (!found.empty()) return found;
-        }
-
-        const TSNode nameField{ ts_node_child_by_field_name(node, "name", 4U) };
-        if (!ts_node_is_null(nameField))
-        {
-            std::string found{ extractIdentifierRecursive(source, nameField) };
-            if (!found.empty()) return found;
-        }
-
-        const uint32_t count{ ts_node_named_child_count(node) };
-        for (uint32_t i{ 0U }; i < count; ++i)
-        {
-            std::string found{ extractIdentifierRecursive(source, ts_node_named_child(node, i)) };
-            if (!found.empty()) return found;
-        }
-        return {};
-    }
-
-    std::string extractAstNodeName(const std::string_view source, const TSNode node)
-    {
-        return extractIdentifierRecursive(source, node);
-    }
-
-    std::string extractFunctionSignature(const std::string_view source, const TSNode funcNode)
-    {
-        if (ts_node_is_null(funcNode)) return {};
-
-        const uint32_t start{ ts_node_start_byte(funcNode) };
-        uint32_t end{ ts_node_end_byte(funcNode) };
-        if (start >= source.size() || end <= start) return {};
-        end = static_cast<uint32_t>(std::min<size_t>(end, source.size()));
-
-        const TSNode bodyField{ ts_node_child_by_field_name(funcNode, "body", 4U) };
-        if (!ts_node_is_null(bodyField))
-        {
-            end = std::min(end, ts_node_start_byte(bodyField));
-        }
-        else
-        {
-            const uint32_t count{ ts_node_named_child_count(funcNode) };
-            for (uint32_t i{ 0U }; i < count; ++i)
-            {
-                const TSNode child{ ts_node_named_child(funcNode, i) };
-                if (isAstBodyNodeKind(ts_node_type(child)))
-                {
-                    end = std::min(end, ts_node_start_byte(child));
-                    break;
-                }
-            }
-        }
-
-        if (end <= start) return {};
-        std::string sig{ trimContextWhitespace(source.substr(start, end - start)) };
-        while (!sig.empty() && (sig.back() == '{' || sig.back() == ':'))
-        {
-            sig.pop_back();
-            sig = std::string{ trimContextWhitespace(sig) };
-        }
-        return sig;
-    }
-
-    static std::string extractClassHeader(const std::string_view source, const TSNode classNode)
-    {
-        const uint32_t start{ ts_node_start_byte(classNode) };
-        uint32_t end{ ts_node_end_byte(classNode) };
-        if (start >= source.size() || end <= start) return {};
-        end = static_cast<uint32_t>(std::min<size_t>(end, source.size()));
-
-        const TSNode bodyField{ ts_node_child_by_field_name(classNode, "body", 4U) };
-        if (!ts_node_is_null(bodyField))
-        {
-            end = std::min(end, ts_node_start_byte(bodyField));
-        }
-        else
-        {
-            const uint32_t count{ ts_node_named_child_count(classNode) };
-            for (uint32_t i{ 0U }; i < count; ++i)
-            {
-                const TSNode child{ ts_node_named_child(classNode, i) };
-                if (isAstBodyNodeKind(ts_node_type(child)))
-                {
-                    end = std::min(end, ts_node_start_byte(child));
-                    break;
-                }
-            }
-        }
-
-        if (end <= start) return {};
-        return std::string{ trimContextWhitespace(source.substr(start, end - start)) };
-    }
-
-    std::string extractClassOutline(const std::string_view source, const TSNode classNode)
-    {
-        if (ts_node_is_null(classNode)) return {};
-
-        const std::string header{ extractClassHeader(source, classNode) };
-        if (header.empty()) return {};
-
-        TSNode bodyNode{};
-        const TSNode bodyField{ ts_node_child_by_field_name(classNode, "body", 4U) };
-        if (!ts_node_is_null(bodyField))
-        {
-            bodyNode = bodyField;
-        }
-        else
-        {
-            const uint32_t count{ ts_node_named_child_count(classNode) };
-            for (uint32_t i{ 0U }; i < count; ++i)
-            {
-                const TSNode child{ ts_node_named_child(classNode, i) };
-                if (isAstBodyNodeKind(ts_node_type(child)))
-                {
-                    bodyNode = child;
-                    break;
-                }
-            }
-        }
-
-        if (ts_node_is_null(bodyNode))
-        {
-            return header + ";";
-        }
-
-        std::ostringstream out{};
-        out << header << "\n{\n";
-
-        const uint32_t childCount{ ts_node_named_child_count(bodyNode) };
-        for (uint32_t i{ 0U }; i < childCount; ++i)
-        {
-            const TSNode member{ ts_node_named_child(bodyNode, i) };
-            const std::string_view kind{ ts_node_type(member) };
-
-            if (kind == "access_specifier")
-            {
-                std::string spec{ trimContextWhitespace(sliceNodeText(source, member)) };
-                if (!spec.empty())
-                {
-                    if (spec.back() != ':') spec.push_back(':');
-                    out << spec << "\n";
-                }
-            }
-            else if (isAstFunctionNodeKind(kind))
-            {
-                const std::string sig{ extractFunctionSignature(source, member) };
-                if (!sig.empty())
-                {
-                    out << "    " << sig << (sig.back() == ';' ? "\n" : ";\n");
-                }
-            }
-            else if (kind == "template_declaration")
-            {
-                const uint32_t subCount{ ts_node_named_child_count(member) };
-                for (uint32_t j{ 0U }; j < subCount; ++j)
-                {
-                    const TSNode sub{ ts_node_named_child(member, j) };
-                    if (isAstFunctionNodeKind(ts_node_type(sub)))
-                    {
-                        const std::string sig{ extractFunctionSignature(source, sub) };
-                        if (!sig.empty())
-                        {
-                            out << "    " << sig << (sig.back() == ';' ? "\n" : ";\n");
-                        }
-                    }
-                    else if (isAstClassNodeKind(ts_node_type(sub)))
-                    {
-                        const std::string nestedHeader{ extractClassHeader(source, sub) };
-                        if (!nestedHeader.empty()) out << "    " << nestedHeader << ";\n";
-                    }
-                }
-            }
-            else if (isAstClassNodeKind(kind))
-            {
-                const std::string nestedHeader{ extractClassHeader(source, member) };
-                if (!nestedHeader.empty()) out << "    " << nestedHeader << ";\n";
-            }
-            else if (isAstMemberOrTopLevelDeclKind(kind))
-            {
-                const TSNode typeChild{ ts_node_child_by_field_name(member, "type", 4U) };
-                const TSNode declChild{ ts_node_child_by_field_name(member, "declarator", 10U) };
-                if (!ts_node_is_null(typeChild) &&
-                    ts_node_is_null(declChild) &&
-                    isAstClassNodeKind(ts_node_type(typeChild)))
-                {
-                    const std::string nestedHeader{ extractClassHeader(source, typeChild) };
-                    if (!nestedHeader.empty()) out << "    " << nestedHeader << ";\n";
-                    continue;
-                }
-
-                const std::string_view declText{ trimContextWhitespace(sliceNodeText(source, member)) };
-                if (!declText.empty()) out << "    " << declText << "\n";
-            }
-        }
-
-        out << "};";
-        return out.str();
-    }
-
-    static void collectFileOutlineRecursive(
-        const std::string_view source,
-        const TSNode node,
-        std::ostringstream& out)
-    {
-        const uint32_t count{ ts_node_named_child_count(node) };
-        for (uint32_t i{ 0U }; i < count; ++i)
-        {
-            const TSNode child{ ts_node_named_child(node, i) };
-            const std::string_view kind{ ts_node_type(child) };
-
-            if (isAstScopeWrapperKind(kind))
-            {
-                collectFileOutlineRecursive(source, child, out);
-            }
-            else if (isAstClassNodeKind(kind))
-            {
-                const std::string outline{ extractClassOutline(source, child) };
-                if (!outline.empty()) out << outline << "\n";
-            }
-            else if (isAstFunctionNodeKind(kind))
-            {
-                const std::string sig{ extractFunctionSignature(source, child) };
-                if (!sig.empty())
-                {
-                    out << sig << (sig.back() == ';' ? "\n" : ";\n");
-                }
-            }
-            else if (isAstMemberOrTopLevelDeclKind(kind))
-            {
-                const std::string_view decl{ trimContextWhitespace(sliceNodeText(source, child)) };
-                if (!decl.empty()) out << decl << "\n";
-            }
-        }
-    }
-
-    std::string extractFileOutline(const std::string_view source, const TSNode rootNode)
-    {
-        if (ts_node_is_null(rootNode) || source.empty()) return {};
-        std::ostringstream out{};
-        collectFileOutlineRecursive(source, rootNode, out);
-        return std::string{ trimContextWhitespace(out.str()) };
-    }
-
-    static void collectCallsRecursive(
-        const std::string_view source,
-        const TSNode node,
-        std::unordered_set<std::string>& seen,
-        std::vector<std::string>& out)
-    {
-        if (ts_node_is_null(node)) return;
-
-        if (isAstCallNodeKind(ts_node_type(node)))
-        {
-            TSNode calleeNode{ ts_node_child_by_field_name(node, "function", 8U) };
-            if (ts_node_is_null(calleeNode))
-            {
-                calleeNode = ts_node_child_by_field_name(node, "name", 4U);
-            }
-            if (ts_node_is_null(calleeNode) && ts_node_named_child_count(node) > 0U)
-            {
-                calleeNode = ts_node_named_child(node, 0U);
-            }
-
-            const std::string calleeName{ extractIdentifierRecursive(source, calleeNode) };
-            if (!calleeName.empty() && seen.insert(calleeName).second)
-            {
-                out.push_back(calleeName);
-            }
-        }
-
-        const uint32_t count{ ts_node_named_child_count(node) };
-        for (uint32_t i{ 0U }; i < count; ++i)
-        {
-            collectCallsRecursive(source, ts_node_named_child(node, i), seen, out);
-        }
-    }
-
-    std::vector<std::string> extractDirectCalleeNames(const std::string_view source, const TSNode funcNode)
-    {
-        std::vector<std::string> out{};
-        if (ts_node_is_null(funcNode) || source.empty()) return out;
-
-        std::unordered_set<std::string> seen{};
-        collectCallsRecursive(source, funcNode, seen, out);
-        return out;
-    }
-
     std::string_view formatContextScopeLabel(const ContextScope scope) noexcept
     {
-        switch (scope)
+        switch(scope)
         {
-            case ContextScope::Function: return "function";
-            case ContextScope::Class:    return "class";
-            case ContextScope::File:     return "file";
-            default:                     return "none";
+        case ContextScope::Function:    return "function";
+        case ContextScope::ClassOrType: return "class";
+        case ContextScope::File:
+        default:                        return "file";
         }
     }
 
     std::string_view formatViolationKindLabel(const ViolationKind kind) noexcept
     {
-        switch (kind)
+        switch(kind)
         {
-            case ViolationKind::DirectedDiamond: return "directed_diamond";
-            case ViolationKind::DuplicateCall:   return "duplicate_call";
-            case ViolationKind::PureLinearChain: return "pure_linear_chain";
-            case ViolationKind::ShortFunction:   return "short_function";
-            default:                             return "unknown";
+        case ViolationKind::DirectedDiamond: return "DirectedDiamond";
+        case ViolationKind::DuplicateCall:   return "DuplicateCall";
+        case ViolationKind::PureLinearChain: return "PureLinearChain";
+        case ViolationKind::ShortFunction:   return "ShortFunction";
+
+        default:                             return "Violation";
         }
     }
 
-    std::string formatCallDepthTrace(
-        const std::vector<std::string>& trace,
-        const uint32_t maxDepth,
-        const bool infiniteDepth)
+    uint32_t estimatePromptTokens(const std::string_view text) noexcept
+    {
+        return text.empty() ? 0U : static_cast<uint32_t>((text.size() + 3ULL) / 4ULL);
+    }
+
+    GraphRagFileMetrics buildGraphRagFileMetrics(
+        const FileAnalysisResult& fileResult,
+        const std::span<const AnalysisViolation> repoViolations,
+        const std::string_view workspaceRoot)
+    {
+        GraphRagFileMetrics out{};
+        out.m_totalComplexity = fileResult.m_totalComplexity;
+        out.m_duplicationPercent = static_cast<float>(fileResult.duplicationRatio() * 100.0);
+        out.m_functions = fileResult.m_functions;
+
+        const std::string targetKey{ normalizeAnalysisPath(fileResult.m_filePath, workspaceRoot) };
+        for (const AnalysisViolation& v : repoViolations)
+        {
+            if(normalizeAnalysisPath(v.m_filePath, workspaceRoot) == targetKey)
+            {
+                out.m_violations.push_back(GraphRagViolation{ .m_kind = v.m_kind, .m_line = v.m_line, .m_functionName = v.m_functionName, .m_message = v.m_summary });
+            }
+        }
+        return out;
+    }
+
+    ResolvedCursorScope resolveCursorScopeFromTree(
+        const TSTree* tree,
+        const std::string_view source,
+        const size_t cursorByteOffset)
+    {
+        ResolvedCursorScope scope{};
+        const size_t clamped{ std::min(cursorByteOffset, source.size()) };
+
+        uint32_t line{ 1U };
+        for(size_t i{ 0ULL }; i < clamped; ++i)
+        {
+            if(source[i] == '\n') ++line;
+        }
+
+        scope.m_cursorLine = line;
+
+        if(!tree || source.empty()) return scope;
+
+        const TSNode root{ ts_tree_root_node(tree) };
+        if(ts_node_is_null(root)) return scope;
+
+        const uint32_t probeByte{
+            static_cast<uint32_t>(std::min(clamped, source.size() - 1UL))
+        };
+        TSNode cur{ ts_node_descendant_for_byte_range(root, probeByte, probeByte) };
+
+        TSNode innermostFn{};
+        TSNode innermostType{};
+
+        while(!ts_node_is_null(cur))
+        {
+            const std::string_view kind{ ts_node_type(cur) };
+            const size_t sByte{ static_cast<size_t>(ts_node_start_byte(cur)) };
+            const size_t eByte{ static_cast<size_t>(ts_node_end_byte(cur)) };
+
+            if(clamped >= sByte && clamped <= eByte)
+            {
+                if(ts_node_is_null(innermostFn) && isMetricFunctionKind(kind))
+                {
+                    innermostFn = cur;
+                }
+
+                if(ts_node_is_null(innermostType) && isMetricTypeScopeKind(kind))
+                {
+                    innermostType = cur;
+                }
+            }
+
+            cur = ts_node_parent(cur);
+        }
+
+        if(!ts_node_is_null(innermostType))
+        {
+            TSNode nm{ ts_node_child_by_field_name(innermostType, "name", 4U) };
+            if(ts_node_is_null(nm)) nm = ts_node_child_by_field_name(innermostType, "type", 4U);
+
+            scope.m_enclosingTypeName = extractLeafTypeIdentifierFromAst(nm, source);
+        }
+
+        if(!ts_node_is_null(innermostFn))
+        {
+            std::string resolvedOwner{};
+            scope.m_scope = ContextScope::Function;
+            scope.m_fnStartByte = static_cast<size_t>(ts_node_start_byte(innermostFn));
+            scope.m_fnEndByte = std::min<size_t>(static_cast<size_t>(ts_node_end_byte(innermostFn)), source.size());
+
+            scope.m_fnStartLine = ts_node_start_point(innermostFn).row + 1U;
+            scope.m_fnEndLine = ts_node_end_point(innermostFn).row + 1U;
+            scope.m_functionName = extractAstFunctionIdentity(
+                innermostFn,
+                source,
+                scope.m_enclosingTypeName,
+                resolvedOwner);
+
+            if(scope.m_enclosingTypeName.empty() && !resolvedOwner.empty())
+            {
+                scope.m_enclosingTypeName = std::move(resolvedOwner);
+            }
+
+            return scope;
+        }
+
+        if(!scope.m_enclosingTypeName.empty())
+        {
+            scope.m_scope = ContextScope::ClassOrType;
+        }
+
+        return scope;
+    }
+
+    const FunctionMetrics* matchExactFunctionMetrics(const ResolvedCursorScope& scope, const std::span<const FunctionMetrics> functions) noexcept
+    {
+        if(scope.m_scope != ContextScope::Function || functions.empty()) return nullptr;
+
+        const FunctionMetrics* best{ nullptr };
+        uint32_t bestDistance{ UINT32_MAX };
+        uint32_t bestSpan{ UINT32_MAX };
+        const std::string_view targetShort{ unqualifiedSymbolTail(scope.m_functionName) };
+
+        for (const FunctionMetrics& fn : functions)
+        {
+            const bool overlaps{
+                fn.m_startLine <= scope.m_fnEndLine && fn.m_endLine >= scope.m_fnStartLine
+            };
+            const bool cursorInside{
+                scope.m_cursorLine >= fn.m_startLine && scope.m_cursorLine <= fn.m_endLine
+            };
+
+            if(!overlaps && !cursorInside) continue;
+
+            const uint32_t lineDiff{
+                (fn.m_startLine > scope.m_fnStartLine)
+                    ? (fn.m_startLine - scope.m_fnStartLine)
+                    : (scope.m_fnStartLine - fn.m_startLine)
+            };
+            const bool nameMatch{
+                fn.m_name == scope.m_functionName ||
+                unqualifiedSymbolTail(fn.m_name) == targetShort
+            };
+
+            const uint32_t scoreDist{ lineDiff + (nameMatch ? 0U : 1000U) };
+            const uint32_t span{
+                (fn.m_endLine >= fn.m_startLine) ? (fn.m_endLine - fn.m_startLine) : UINT32_MAX
+            };
+
+            if(!best || scoreDist < bestDistance || (scoreDist == bestDistance && span < bestSpan))
+            {
+                best = &fn;
+                bestDistance = scoreDist;
+                bestSpan = span;
+            }
+        }
+        return best;
+    }
+
+    std::string formatClassDefinitionsOutline(const std::string_view className, const FileSymbols& fileSyms)
+    {
+        if(className.empty()) return {};
+
+        std::ostringstream out{};
+        out << "type " << className;
+
+        bool firstBase{ true };
+        for (const InheritanceEdge& edge : fileSyms.m_inheritance)
+        {
+            if(edge.m_derivedType != className || edge.m_baseType.empty()) continue;
+
+            out << (firstBase ? " : " : ", ") << edge.m_baseType;
+            firstBase = false;
+        }
+        out << " {\n";
+
+        for (const IndexedSymbol& sym : fileSyms.m_symbols)
+        {
+            if(sym.m_ownerType != className) continue;
+
+            out << "  L" << sym.m_lineNumber << ": ";
+            if(!sym.m_signature.empty())
+            {
+                out << sym.m_signature << ";\n";
+            }
+            else if(!sym.m_returnType.empty())
+            {
+                out << sym.m_returnType << " " << sym.m_name << ";\n";
+            }
+            else
+            {
+                out << sym.m_name << ";\n";
+            }
+        }
+        out << "}";
+
+        return out.str();
+    }
+
+    std::string formatFileDefinitionsOutline(const FileSymbols& fileSyms)
     {
         std::ostringstream out{};
-        out << "max_call_depth=" << (infiniteDepth ? std::string{ "infinite" } : std::to_string(maxDepth));
-        if (!trace.empty())
+        if(!fileSyms.m_imports.empty())
         {
-            out << " trace=";
-            for (size_t i{ 0ULL }; i < trace.size(); ++i)
+            out << "imports: ";
+            const size_t limit{ std::min<size_t>(fileSyms.m_imports.size(), 16ULL) };
+            for(size_t i{ 0ULL }; i < limit; ++i)
             {
-                if (i > 0ULL) out << " -> ";
-                out << trace[i];
+                if(i > 0ULL) out << ", ";
+
+                out << fileSyms.m_imports[i];
+            }
+            if(fileSyms.m_imports.size() > limit)
+            {
+                out << " (+" << (fileSyms.m_imports.size() - limit) << " more)";
+            }
+
+            out << "\n";
+        }
+
+        for (const IndexedSymbol& sym : fileSyms.m_symbols)
+        {
+            out << "L" << sym.m_lineNumber << " ";
+            if(!sym.m_ownerType.empty())
+            {
+                out << sym.m_ownerType << "::";
+            }
+
+            if(!sym.m_signature.empty())
+            {
+                out << sym.m_signature << ";\n";
+            }
+            else if(!sym.m_returnType.empty())
+            {
+                out << sym.m_name << " -> " << sym.m_returnType << ";\n";
+            }
+            else
+            {
+                out << sym.m_name << ";\n";
             }
         }
         return out.str();
     }
 
-    std::string truncateContextToTokenBudget(
-        const std::string_view text,
-        const uint32_t maxTokens,
-        bool& outTruncated)
+    std::string formatDirectCalleeSignatures(
+        const std::span<const std::string> callees,
+        const FileSymbols* liveSyms,
+        const RepoSymbolIndex* index,
+        const size_t maxCallees)
     {
-        outTruncated = false;
-        if (text.empty()) return {};
-        if (maxTokens == 0U)
-        {
-            outTruncated = true;
-            return {};
-        }
-
-        const uint32_t estimated{ estimateTokenCountFallback(text) };
-        if (estimated <= maxTokens) return std::string{ text };
-
-        outTruncated = true;
-        constexpr std::string_view kMarker{ "\n... [context truncated to token budget]" };
-        const size_t maxBytes{ static_cast<size_t>(maxTokens) * 4ULL };
-        if (maxBytes <= kMarker.size())
-        {
-            return std::string{ text.substr(0ULL, std::min(text.size(), maxBytes)) };
-        }
-
-        size_t cutPos{ std::min(text.size(), maxBytes - kMarker.size()) };
-        // Back up to avoid splitting a multi-byte UTF-8 sequence
-        while (cutPos > 0ULL && (static_cast<unsigned char>(text[cutPos]) & 0xC0U) == 0x80U)
-        {
-            --cutPos;
-        }
-        return std::string{ text.substr(0ULL, cutPos) } + std::string{ kMarker };
-    }
-
-    static std::string buildCalleeSignaturesBlock(
-        const std::vector<std::string>& callees,
-        const std::vector<GraphRagSymbol>* symbols)
-    {
-        if (callees.empty() || !symbols || symbols->empty()) return {};
+        if(callees.empty()) return {};
 
         std::ostringstream out{};
         std::unordered_set<std::string> emitted{};
+        size_t count{ 0ULL };
 
-        for (const std::string& name : callees)
+        for (const std::string& rawCallee : callees)
         {
-            for (const GraphRagSymbol& sym : *symbols)
-            {
-                if (sym.m_name != name) continue;
-                const std::string key{ sym.m_filePath + ":" + std::to_string(sym.m_line) + ":" + sym.m_signature };
-                if (!emitted.insert(key).second) continue;
+            if(count >= maxCallees) break;
 
-                out << "- " << (sym.m_signature.empty() ? sym.m_name : sym.m_signature);
-                if (!sym.m_filePath.empty())
+            const std::string shortName{ unqualifiedSymbolTail(rawCallee) };
+            if(shortName.empty() || !emitted.insert(shortName).second) continue;
+
+            bool matched{ false };
+            if(liveSyms)
+            {
+                for (const IndexedSymbol& sym : liveSyms->m_symbols)
                 {
-                    out << " (" << sym.m_filePath;
-                    if (sym.m_line > 0U) out << ":" << sym.m_line;
-                    out << ")";
-                }
-                out << "\n";
-            }
-        }
-        return std::string{ trimContextWhitespace(out.str()) };
-    }
-
-    static std::string buildViolationsBlock(
-        const GraphRagFileMetrics* metrics,
-        const AiContextConfig& cfg,
-        const ContextScope scope,
-        const std::string_view scopeName,
-        const uint32_t rangeStartLine,
-        const uint32_t rangeEndLine)
-    {
-        if (!metrics || metrics->m_violations.empty()) return {};
-
-        std::ostringstream out{};
-        for (const GraphRagViolation& v : metrics->m_violations)
-        {
-            if (!cfg.isViolationEnabled(v.m_kind)) continue;
-
-            bool matchesScope{ scope == ContextScope::File };
-            if (scope == ContextScope::Function)
-            {
-                matchesScope = (!scopeName.empty() && v.m_functionName == scopeName) ||
-                               (v.m_line >= rangeStartLine && v.m_line <= rangeEndLine);
-            }
-            else if (scope == ContextScope::Class)
-            {
-                matchesScope = (v.m_line >= rangeStartLine && v.m_line <= rangeEndLine);
-            }
-
-            if (!matchesScope) continue;
-
-            out << "- [" << formatViolationKindLabel(v.m_kind) << "]";
-            if (v.m_line > 0U) out << " L" << v.m_line;
-            if (!v.m_functionName.empty()) out << " " << v.m_functionName;
-            if (!v.m_message.empty()) out << ": " << v.m_message;
-            out << "\n";
-        }
-        return std::string{ trimContextWhitespace(out.str()) };
-    }
-
-    GraphRagPacket buildGraphRagContext(const GraphRagRequest& request)
-    {
-        GraphRagPacket packet{};
-        if (!request.m_contextConfig.m_enabled) return packet;
-
-        const size_t clampedOffset{ std::min(request.m_cursorOffset, request.m_source.size()) };
-        packet.m_cursorLine = computeLineNumberAtOffset(request.m_source, clampedOffset);
-
-        uint32_t scopeStartLine{ 1U };
-        uint32_t scopeEndLine{ UINT32_MAX };
-        std::vector<std::string> calleeNames{};
-
-        if (request.m_tsLanguage && !request.m_source.empty())
-        {
-            TSParser* parser{ ts_parser_new() };
-            if (parser)
-            {
-                ts_parser_set_language(parser, request.m_tsLanguage);
-                TSTree* tree{ ts_parser_parse_string(
-                    parser,
-                    nullptr,
-                    request.m_source.data(),
-                    static_cast<uint32_t>(request.m_source.size())) };
-
-                if (tree)
-                {
-                    const TSNode root{ ts_tree_root_node(tree) };
-                    const uint32_t probeByte{ static_cast<uint32_t>(clampedOffset) };
-                    TSNode cur{ ts_node_descendant_for_byte_range(root, probeByte, probeByte) };
-
-                    TSNode enclosingFunc{};
-                    TSNode enclosingClass{};
-                    while (!ts_node_is_null(cur))
+                    if(sym.m_name == shortName && !sym.m_signature.empty())
                     {
-                        const std::string_view kind{ ts_node_type(cur) };
-                        if (ts_node_is_null(enclosingFunc) && isAstFunctionNodeKind(kind))
-                        {
-                            enclosingFunc = cur;
-                        }
-                        if (ts_node_is_null(enclosingClass) && isAstClassNodeKind(kind))
-                        {
-                            enclosingClass = cur;
-                        }
-                        cur = ts_node_parent(cur);
-                    }
-
-                    if (!ts_node_is_null(enclosingFunc))
-                    {
-                        packet.m_scope = ContextScope::Function;
-                        packet.m_scopeName = extractAstNodeName(request.m_source, enclosingFunc);
-                        scopeStartLine = ts_node_start_point(enclosingFunc).row + 1U;
-                        scopeEndLine = ts_node_end_point(enclosingFunc).row + 1U;
-
-                        if (request.m_contextConfig.m_includeAst)
-                        {
-                            packet.m_astContext = std::string{ trimContextWhitespace(sliceNodeText(request.m_source, enclosingFunc)) };
-                        }
-                        calleeNames = extractDirectCalleeNames(request.m_source, enclosingFunc);
-                    }
-                    else if (!ts_node_is_null(enclosingClass))
-                    {
-                        packet.m_scope = ContextScope::Class;
-                        packet.m_scopeName = extractAstNodeName(request.m_source, enclosingClass);
-                        scopeStartLine = ts_node_start_point(enclosingClass).row + 1U;
-                        scopeEndLine = ts_node_end_point(enclosingClass).row + 1U;
-
-                        if (request.m_contextConfig.m_includeAst)
-                        {
-                            packet.m_astContext = extractClassOutline(request.m_source, enclosingClass);
-                        }
-                    }
-                    else
-                    {
-                        packet.m_scope = ContextScope::File;
-                        packet.m_scopeName = std::string{ request.m_filePath };
-                        if (request.m_contextConfig.m_includeAst)
-                        {
-                            packet.m_astContext = extractFileOutline(request.m_source, root);
-                        }
-                    }
-
-                    ts_tree_delete(tree);
-                }
-                ts_parser_delete(parser);
-            }
-        }
-        else if (!request.m_source.empty() || request.m_fileMetrics != nullptr)
-        {
-            packet.m_scope = ContextScope::File;
-            packet.m_scopeName = std::string{ request.m_filePath };
-        }
-
-        // Static Analysis Metrics Assembly
-        if (request.m_fileMetrics)
-        {
-            const GraphRagFileMetrics& fm{ *request.m_fileMetrics };
-            std::ostringstream metricsOut{};
-
-            if (packet.m_scope == ContextScope::Function)
-            {
-                const GraphRagFunctionMetrics* matchedFn{ nullptr };
-                for (const GraphRagFunctionMetrics& fn : fm.m_functions)
-                {
-                    if ((!packet.m_scopeName.empty() && fn.m_name == packet.m_scopeName) ||
-                        (fn.m_startLine > 0U && packet.m_cursorLine >= fn.m_startLine && packet.m_cursorLine <= fn.m_endLine))
-                    {
-                        matchedFn = &fn;
+                        out << "  - " << sym.m_signature << " (" << sym.m_filePath << ":" << sym.m_lineNumber << ")\n";
+                        matched = true;
+                        ++count;
                         break;
                     }
                 }
-
-                if (matchedFn)
-                {
-                    if (request.m_contextConfig.m_includeCodeComplexity)
-                    {
-                        metricsOut << "cyclomatic_complexity=" << matchedFn->m_cyclomaticComplexity << "\n";
-                    }
-                    if (request.m_contextConfig.m_includeFunctionDepth)
-                    {
-                        metricsOut << formatCallDepthTrace(
-                            matchedFn->m_callDepthTrace,
-                            matchedFn->m_maxCallDepth,
-                            matchedFn->m_infiniteCallDepth) << "\n";
-                    }
-                    if (request.m_contextConfig.m_includeDuplicateCode)
-                    {
-                        metricsOut << "duplicate_lines=" << matchedFn->m_duplicateLineCount << "\n";
-                    }
-
-                    // Merge trace symbols into 1-hop callee lookup if not already present
-                    for (const std::string& traceSym : matchedFn->m_callDepthTrace)
-                    {
-                        if (traceSym != matchedFn->m_name &&
-                            std::find(calleeNames.begin(), calleeNames.end(), traceSym) == calleeNames.end())
-                        {
-                            calleeNames.push_back(traceSym);
-                        }
-                    }
-                }
-            }
-            else if (packet.m_scope == ContextScope::Class)
-            {
-                uint32_t classComplexity{ 0U };
-                uint32_t classDupLines{ 0U };
-                uint32_t maxDepth{ 0U };
-                bool anyInfinite{ false };
-                const std::vector<std::string>* deepestTrace{ nullptr };
-
-                for (const GraphRagFunctionMetrics& fn : fm.m_functions)
-                {
-                    if (fn.m_startLine < scopeStartLine || fn.m_endLine > scopeEndLine) continue;
-                    classComplexity += fn.m_cyclomaticComplexity;
-                    classDupLines += fn.m_duplicateLineCount;
-                    if (fn.m_infiniteCallDepth)
-                    {
-                        anyInfinite = true;
-                        deepestTrace = &fn.m_callDepthTrace;
-                    }
-                    else if (!anyInfinite && fn.m_maxCallDepth >= maxDepth)
-                    {
-                        maxDepth = fn.m_maxCallDepth;
-                        if (!fn.m_callDepthTrace.empty()) deepestTrace = &fn.m_callDepthTrace;
-                    }
-                }
-
-                if (request.m_contextConfig.m_includeCodeComplexity)
-                {
-                    metricsOut << "class_total_complexity=" << classComplexity << "\n";
-                }
-                if (request.m_contextConfig.m_includeFunctionDepth)
-                {
-                    const std::vector<std::string> emptyTrace{};
-                    metricsOut << formatCallDepthTrace(deepestTrace ? *deepestTrace : emptyTrace, maxDepth, anyInfinite) << "\n";
-                }
-                if (request.m_contextConfig.m_includeDuplicateCode)
-                {
-                    metricsOut << "class_duplicate_lines=" << classDupLines << "\n";
-                }
-            }
-            else if (packet.m_scope == ContextScope::File)
-            {
-                if (request.m_contextConfig.m_includeCodeComplexity)
-                {
-                    metricsOut << "file_total_complexity=" << fm.m_totalComplexity << "\n";
-                }
-                if (request.m_contextConfig.m_includeDuplicateCode)
-                {
-                    metricsOut << "file_duplication_percent=" << std::fixed << std::setprecision(1) << fm.m_duplicationPercent << "%\n";
-                }
-                if (request.m_contextConfig.m_includeFunctionDepth && !fm.m_functions.empty())
-                {
-                    uint32_t maxDepth{ 0U };
-                    bool anyInfinite{ false };
-                    const std::vector<std::string>* deepestTrace{ nullptr };
-                    for (const GraphRagFunctionMetrics& fn : fm.m_functions)
-                    {
-                        if (fn.m_infiniteCallDepth)
-                        {
-                            anyInfinite = true;
-                            deepestTrace = &fn.m_callDepthTrace;
-                        }
-                        else if (!anyInfinite && fn.m_maxCallDepth >= maxDepth)
-                        {
-                            maxDepth = fn.m_maxCallDepth;
-                            if (!fn.m_callDepthTrace.empty()) deepestTrace = &fn.m_callDepthTrace;
-                        }
-                    }
-                    const std::vector<std::string> emptyTrace{};
-                    metricsOut << formatCallDepthTrace(deepestTrace ? *deepestTrace : emptyTrace, maxDepth, anyInfinite) << "\n";
-                }
             }
 
-            packet.m_metricsContext = std::string{ trimContextWhitespace(metricsOut.str()) };
-            packet.m_violationsContext = buildViolationsBlock(
-                request.m_fileMetrics,
-                request.m_contextConfig,
-                packet.m_scope,
-                packet.m_scopeName,
-                scopeStartLine,
-                scopeEndLine);
-        }
-
-        if (packet.m_scope == ContextScope::Function)
-        {
-            packet.m_calleeContext = buildCalleeSignaturesBlock(calleeNames, request.m_symbols);
-        }
-
-        // Assemble final prompt block
-        std::ostringstream block{};
-        if (packet.m_scope != ContextScope::None)
-        {
-            block << "[SPECTRE CONTEXT scope=" << formatContextScopeLabel(packet.m_scope);
-            if (!packet.m_scopeName.empty()) block << " target=" << packet.m_scopeName;
-            if (!request.m_filePath.empty()) block << " file=" << request.m_filePath;
-            block << " line=" << packet.m_cursorLine << "]\n";
-
-            if (!packet.m_metricsContext.empty())
+            if(!matched && index)
             {
-                block << "[METRICS]\n" << packet.m_metricsContext << "\n";
-            }
-            if (!packet.m_violationsContext.empty())
-            {
-                block << "[VIOLATIONS]\n" << packet.m_violationsContext << "\n";
-            }
-            if (!packet.m_calleeContext.empty())
-            {
-                block << "[CALLEE SIGNATURES]\n" << packet.m_calleeContext << "\n";
-            }
-            if (!packet.m_astContext.empty())
-            {
-                block << "[CODE]\n" << packet.m_astContext << "\n";
+                const std::vector<IndexedSymbol> defs{ index->getDefinitionsByName(shortName) };
+                if(!defs.empty())
+                {
+                    const IndexedSymbol& best{ defs.front() };
+                    const std::string& sig{ !best.m_signature.empty() ? best.m_signature : best.m_name };
+                    out << "  - " << sig << " (" << best.m_filePath << ":" << best.m_lineNumber << ")\n";
+                    ++count;
+                }
             }
         }
-
-        const std::string rawBlock{ trimContextWhitespace(block.str()) };
-        if (request.m_maxTokens > 0U)
-        {
-            packet.m_promptBlock = truncateContextToTokenBudget(rawBlock, request.m_maxTokens, packet.m_truncated);
-        }
-        else
-        {
-            packet.m_promptBlock = rawBlock;
-        }
-        packet.m_estimatedTokens = estimateTokenCountFallback(packet.m_promptBlock);
-        return packet;
+        return out.str();
     }
-    
-    GraphRagFileMetrics buildGraphRagFileMetrics(
-        const FileAnalysisResult& fileAnalysis,
-        const std::vector<AnalysisViolation>& repoViolations,
-        const std::string_view rootDir)
+
+    GraphRagPacket buildGraphRagContext(const GraphRagRequest& req)
     {
-        GraphRagFileMetrics out{};
-        out.m_totalComplexity = fileAnalysis.m_totalComplexity;
-        out.m_duplicationPercent = static_cast<float>(fileAnalysis.duplicationRatio() * 100.0);
-
-        out.m_functions.reserve(fileAnalysis.m_functions.size());
-        for (const FunctionMetrics& fn : fileAnalysis.m_functions)
+        GraphRagPacket pkt{};
+        if(!req.m_contextConfig.m_enabled || req.m_source.empty())
         {
-            uint32_t dupLinesInFn{ 0U };
-            if (!fileAnalysis.m_duplicatedLines.empty() && fn.m_startLine > 0U && fn.m_endLine >= fn.m_startLine)
-            {
-                const auto lo{ std::lower_bound(
-                    fileAnalysis.m_duplicatedLines.begin(),
-                    fileAnalysis.m_duplicatedLines.end(),
-                    fn.m_startLine) };
-                const auto hi{ std::upper_bound(
-                    lo,
-                    fileAnalysis.m_duplicatedLines.end(),
-                    fn.m_endLine) };
-                dupLinesInFn = static_cast<uint32_t>(std::distance(lo, hi));
-            }
-
-            out.m_functions.push_back(GraphRagFunctionMetrics{
-                fn.m_name,
-                fn.m_startLine,
-                fn.m_endLine,
-                fn.m_cyclomaticComplexity,
-                fn.hasInfiniteCallDepth() ? 0U : fn.m_maxCallDepth,
-                fn.hasInfiniteCallDepth(),
-                fn.m_callDepthTrace,
-                dupLinesInFn
-            });
+            return pkt;
         }
 
-        const std::string targetNorm{ normalizeRelativePath(fileAnalysis.m_filePath, rootDir) };
-        for (const AnalysisViolation& v : repoViolations)
+        const ResolvedCursorScope scope{
+            resolveCursorScopeFromTree(req.m_tree, req.m_source, req.m_cursorOffset)
+        };
+        pkt.m_scope = scope.m_scope;
+
+        if(scope.m_scope == ContextScope::Function) pkt.m_scopeName = scope.m_functionName;
+        else if(scope.m_scope == ContextScope::ClassOrType) pkt.m_scopeName = scope.m_enclosingTypeName;
+        else pkt.m_scopeName = std::string{ req.m_filePath };
+
+        FileSymbols extractedFallback{};
+        const FileSymbols* symsPtr{ req.m_liveFileSymbols };
+        if(!symsPtr && req.m_tree)
         {
-            if (!targetNorm.empty() && normalizeRelativePath(v.m_filePath, rootDir) != targetNorm)
-            {
-                continue;
-            }
-            out.m_violations.push_back(GraphRagViolation{
-                v.m_kind,
-                v.m_functionName,
-                v.m_line,
-                !v.m_detail.empty() ? v.m_detail : v.m_summary
-            });
+            extractedFallback = extractSymbolsFromTree(req.m_tree, req.m_source, req.m_language, req.m_filePath);
+            symsPtr = &extractedFallback;
         }
 
-        return out;
+        const FunctionMetrics* activeFnMetrics{
+            req.m_fileMetrics
+                ? matchExactFunctionMetrics(scope, req.m_fileMetrics->m_functions)
+                : nullptr
+        };
+
+        std::vector<std::string> sections{};
+        sections.reserve(5ULL);
+
+        {
+            std::ostringstream hdr{};
+            hdr << "[SPECTRE CONTEXT | file=" << (req.m_filePath.empty() ? "[buffer]" : req.m_filePath)
+                << " | line=" << scope.m_cursorLine
+                << " | scope=" << formatContextScopeLabel(scope.m_scope);
+
+            if(!pkt.m_scopeName.empty()) hdr << ":" << pkt.m_scopeName;
+
+            hdr << "]";
+            sections.push_back(hdr.str());
+        }
+
+        if(req.m_contextConfig.m_includeAst)
+        {
+            if(scope.m_scope == ContextScope::Function && scope.m_fnEndByte > scope.m_fnStartByte)
+            {
+                std::ostringstream fnSec{};
+                fnSec << "[ACTIVE FUNCTION IMPLEMENTATION | L" << scope.m_fnStartLine
+                      << "-L" << scope.m_fnEndLine << "]\n"
+                      << req.m_source.substr(scope.m_fnStartByte, scope.m_fnEndByte - scope.m_fnStartByte);
+
+                sections.push_back(fnSec.str());
+
+                if(!scope.m_enclosingTypeName.empty() && symsPtr)
+                {
+                    const std::string clsOutline{ formatClassDefinitionsOutline(scope.m_enclosingTypeName, *symsPtr) };
+                    if(!clsOutline.empty())
+                    {
+                        sections.push_back("[ENCLOSING TYPE DEFINITIONS]\n" + clsOutline);
+                    }
+                }
+
+                if(activeFnMetrics && !activeFnMetrics->m_callees.empty())
+                {
+                    const std::string calleeSigs{
+                        formatDirectCalleeSignatures(activeFnMetrics->m_callees, symsPtr, req.m_symbolIndex)
+                    };
+                    if(!calleeSigs.empty())
+                    {
+                        sections.push_back("[DIRECT CALLEE SIGNATURES]\n" + calleeSigs);
+                    }
+                }
+            }
+            else if(scope.m_scope == ContextScope::ClassOrType && symsPtr)
+            {
+                const std::string clsDefs{ formatClassDefinitionsOutline(scope.m_enclosingTypeName, *symsPtr) };
+                if(!clsDefs.empty())
+                {
+                    sections.push_back("[CLASS DEFINITIONS]\n" + clsDefs);
+                }
+            }
+            else if(symsPtr)
+            {
+                const std::string fileDefs{ formatFileDefinitionsOutline(*symsPtr) };
+                if(!fileDefs.empty())
+                {
+                    sections.push_back("[FILE DEFINITIONS]\n" + fileDefs);
+                }
+            }
+        }
+
+        if(req.m_fileMetrics)
+        {
+            std::ostringstream meta{};
+            bool hasMeta{ false };
+
+            if(req.m_contextConfig.m_includeCodeComplexity)
+            {
+                if(activeFnMetrics)
+                {
+                    meta << "function_complexity=" << activeFnMetrics->m_cyclomaticComplexity << " ";
+                }
+
+                meta << "file_complexity=" << req.m_fileMetrics->m_totalComplexity << " ";
+                hasMeta = true;
+            }
+
+            if(req.m_contextConfig.m_includeDuplicateCode)
+            {
+                meta << "file_duplication=" << std::fixed << std::setprecision(1)
+                     << req.m_fileMetrics->m_duplicationPercent << "% ";
+                hasMeta = true;
+            }
+
+            if(req.m_contextConfig.m_includeFunctionDepth && activeFnMetrics)
+            {
+                meta << "\nmax_call_depth=" << formatCallDepth(activeFnMetrics->m_maxCallDepth);
+                if(activeFnMetrics->m_callDepthTrace.size() >= 2ULL)
+                {
+                    meta << " | longest_trace: ";
+                    for(size_t i{ 0ULL }; i < activeFnMetrics->m_callDepthTrace.size(); ++i)
+                    {
+                        if(i > 0ULL) meta << " -> ";
+
+                        meta << activeFnMetrics->m_callDepthTrace[i];
+                    }
+                }
+
+                hasMeta = true;
+            }
+
+            const std::string_view fnShort{ unqualifiedSymbolTail(scope.m_functionName) };
+            for (const GraphRagViolation& v : req.m_fileMetrics->m_violations)
+            {
+                if(!req.m_contextConfig.isViolationEnabled(v.m_kind)) continue;
+
+                if(scope.m_scope == ContextScope::Function
+                    && !v.m_functionName.empty()
+                    && v.m_functionName != scope.m_functionName
+                    && unqualifiedSymbolTail(v.m_functionName) != fnShort)
+                {
+                    continue;
+                }
+
+                meta << "\nviolation [" << formatViolationKindLabel(v.m_kind) << "] L"
+                     << v.m_line << ": " << v.m_message;
+                hasMeta = true;
+            }
+
+            if(hasMeta)
+            {
+                sections.push_back("[STATIC ANALYSIS]\n" + meta.str());
+            }
+        }
+
+        const size_t maxBytes{ static_cast<size_t>(std::max(128U, req.m_maxTokens)) * 4ULL };
+        std::string assembled{};
+        for (const std::string& sec : sections)
+        {
+            if(sec.empty()) continue;
+
+            const size_t sepBytes{ assembled.empty() ? 0ULL : 2ULL };
+            if((assembled.size() + sepBytes + sec.size()) > maxBytes)
+            {
+                pkt.m_truncated = true;
+                const size_t avail{ (maxBytes > (assembled.size() + sepBytes)) ? (maxBytes - assembled.size() - sepBytes) : 0ULL };
+                if(avail > 32ULL)
+                {
+                    if(!assembled.empty()) assembled += "\n\n";
+
+                    assembled.append(sec.data(), avail - 14ULL);
+                    assembled += "\n...[truncated]";
+                }
+
+                break;
+            }
+
+            if(!assembled.empty()) assembled += "\n\n";
+
+            assembled += sec;
+        }
+
+        pkt.m_estimatedTokens = estimatePromptTokens(assembled);
+        pkt.m_promptBlock = std::move(assembled);
+        return pkt;
     }
 }

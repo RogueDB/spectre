@@ -1,6 +1,7 @@
 #include "platform/terminal.h"
 
 #include <array>
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 
@@ -10,27 +11,92 @@
 #include <stdio.h>
 #else
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #endif
 
 namespace rogue
 {
-    namespace
+#ifdef _WIN32
+    static std::atomic<bool> g_windowResized{ false };
+#else
+    static volatile std::sig_atomic_t g_windowResized{ 0 };
+
+    void handleSigwinch(const int /*sig*/) noexcept
+    {
+        g_windowResized = 1;
+    }
+#endif
+
+    WakeSignal::WakeSignal() noexcept
     {
 #ifdef _WIN32
-        volatile bool g_windowResized{ false };
+        m_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 #else
-        volatile std::sig_atomic_t g_windowResized{ 0 };
-        void handleSigwinch(int) noexcept { g_windowResized = 1; }
+        m_fd = ::eventfd(0U, EFD_NONBLOCK | EFD_CLOEXEC);
 #endif
-    } // namespace
+    }
+
+    WakeSignal::~WakeSignal()
+    {
+#ifdef _WIN32
+        if (m_event != nullptr)
+        {
+            CloseHandle(m_event);
+            m_event = nullptr;
+        }
+#else
+        if (m_fd >= 0)
+        {
+            ::close(m_fd);
+            m_fd = -1;
+        }
+#endif
+    }
+
+    void WakeSignal::notify() noexcept
+    {
+#ifdef _WIN32
+        if (m_event != nullptr)
+        {
+            SetEvent(m_event);
+        }
+#else
+        if (m_fd >= 0)
+        {
+            const uint64_t inc{ 1ULL };
+            [[maybe_unused]] const ssize_t r{ ::write(m_fd, &inc, sizeof(inc)) };
+        }
+#endif
+    }
+
+    void WakeSignal::clear() noexcept
+    {
+#ifdef _WIN32
+        if (m_event != nullptr)
+        {
+            ResetEvent(m_event);
+        }
+#else
+        if (m_fd >= 0)
+        {
+            uint64_t val{ 0ULL };
+            for (;;)
+            {
+                const ssize_t r{ ::read(m_fd, &val, sizeof(val)) };
+                if (r > 0) continue;
+                if (r < 0 && errno == EINTR) continue;
+                break;
+            }
+        }
+#endif
+    }
 
     bool consumeWindowResized() noexcept
     {
 #ifdef _WIN32
-        g_windowResized = false;
-        return true;
+        return g_windowResized.exchange(false, std::memory_order_acq_rel);
 #else
         const bool resized{ g_windowResized != 0 };
         if (resized) g_windowResized = 0;
@@ -38,69 +104,92 @@ namespace rogue
 #endif
     }
 
-    void writeRawStdout(const std::string_view seq) noexcept
+    uint8_t waitForTerminalOrWake(WakeSignal& wake) noexcept
     {
-        if (seq.empty()) return;
-#ifdef _WIN32
-        HANDLE hOut{ GetStdHandle(STD_OUTPUT_HANDLE) };
-        if (hOut != INVALID_HANDLE_VALUE && hOut != nullptr)
+        if (consumeWindowResized())
         {
-            size_t totalWritten{ 0ULL };
-            while (totalWritten < seq.size())
-            {
-                const size_t remaining{ seq.size() - totalWritten };
-                const DWORD chunk{ static_cast<DWORD>(remaining > 32768ULL ? 32768ULL : remaining) };
-                DWORD written{ 0 };
-                if (!WriteFile(hOut, seq.data() + totalWritten, chunk, &written, nullptr) || written == 0)
-                {
-                    break;
-                }
-                totalWritten += static_cast<size_t>(written);
-            }
+            return WakeResize;
         }
-#else
-        size_t totalWritten{ 0ULL };
-        while (totalWritten < seq.size())
-        {
-            const ssize_t n{ ::write(STDOUT_FILENO, seq.data() + totalWritten, seq.size() - totalWritten) };
-            if (n <= 0) break;
-            totalWritten += static_cast<size_t>(n);
-        }
-#endif
-    }
 
-    TerminalSize queryTerminalSize() noexcept
-    {
-#ifdef _WIN32
-        HANDLE hOut{ GetStdHandle(STD_OUTPUT_HANDLE) };
-        CONSOLE_SCREEN_BUFFER_INFO csbi{};
-        if (hOut != INVALID_HANDLE_VALUE && hOut != nullptr && GetConsoleScreenBufferInfo(hOut, &csbi))
-        {
-            const uint32_t cols{ static_cast<uint32_t>(csbi.srWindow.Right - csbi.srWindow.Left + 1) };
-            const uint32_t rows{ static_cast<uint32_t>(csbi.srWindow.Bottom - csbi.srWindow.Top + 1) };
-            return TerminalSize{ rows, cols };
-        }
-        return TerminalSize{ 24U, 80U };
-#else
-        winsize ws{};
-        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_col > 0)
-        {
-            return TerminalSize{ static_cast<uint32_t>(ws.ws_row), static_cast<uint32_t>(ws.ws_col) };
-        }
-        return TerminalSize{ 24U, 80U };
-#endif
-    }
-
-    size_t readTerminalBytes(char* buffer, const size_t maxBytes, const int timeoutMs) noexcept
-    {
 #ifdef _WIN32
         HANDLE hIn{ GetStdHandle(STD_INPUT_HANDLE) };
-        if (hIn == INVALID_HANDLE_VALUE || hIn == nullptr || maxBytes == 0ULL) return 0ULL;
+        HANDLE handles[2]{ nullptr, nullptr };
+        DWORD count{ 0 };
 
-        if (WaitForSingleObject(hIn, static_cast<DWORD>(timeoutMs)) != WAIT_OBJECT_0)
+        if (hIn != INVALID_HANDLE_VALUE && hIn != nullptr)
         {
-            return 0ULL;
+            handles[count++] = hIn;
         }
+        if (wake.nativeHandle() != nullptr)
+        {
+            handles[count++] = wake.nativeHandle();
+        }
+        if (count == 0) return WakeNone;
+
+        const DWORD waitRes{ WaitForMultipleObjects(count, handles, FALSE, INFINITE) };
+        uint8_t mask{ WakeNone };
+
+        if (waitRes >= WAIT_OBJECT_0 && waitRes < WAIT_OBJECT_0 + count)
+        {
+            const HANDLE triggered{ handles[waitRes - WAIT_OBJECT_0] };
+            if (triggered == hIn)
+            {
+                mask |= WakeInput;
+                if (wake.nativeHandle() != nullptr &&
+                    WaitForSingleObject(wake.nativeHandle(), 0) == WAIT_OBJECT_0)
+                {
+                    mask |= WakeAsync;
+                }
+            }
+            else
+            {
+                mask |= WakeAsync;
+            }
+        }
+        if (consumeWindowResized())
+        {
+            mask |= WakeResize;
+        }
+        return mask;
+#else
+        std::array<pollfd, 2> pfds{};
+        pfds[0].fd = STDIN_FILENO;
+        pfds[0].events = POLLIN;
+        pfds[1].fd = wake.nativeFd();
+        pfds[1].events = POLLIN;
+
+        const nfds_t nfds{ (pfds[1].fd >= 0) ? 2U : 1U };
+        const int rc{ ::poll(pfds.data(), nfds, -1) };
+
+        uint8_t mask{ WakeNone };
+        if (consumeWindowResized())
+        {
+            mask |= WakeResize;
+        }
+        if (rc < 0)
+        {
+            return mask;
+        }
+        if ((pfds[0].revents & POLLIN) != 0)
+        {
+            mask |= WakeInput;
+        }
+        if (nfds == 2U && (pfds[1].revents & POLLIN) != 0)
+        {
+            wake.clear();
+            mask |= WakeAsync;
+        }
+        return mask;
+#endif
+    }
+
+    size_t drainTerminalInput(char* buffer, const size_t maxBytes) noexcept
+    {
+        if (!buffer || maxBytes == 0ULL) return 0ULL;
+
+#ifdef _WIN32
+        HANDLE hIn{ GetStdHandle(STD_INPUT_HANDLE) };
+        if (hIn == INVALID_HANDLE_VALUE || hIn == nullptr) return 0ULL;
 
         DWORD pending{ 0 };
         if (!GetNumberOfConsoleInputEvents(hIn, &pending) || pending == 0)
@@ -124,14 +213,13 @@ namespace rogue
             const INPUT_RECORD& rec{ records[i] };
             if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT)
             {
-                g_windowResized = true;
+                g_windowResized.store(true, std::memory_order_release);
                 continue;
             }
             if (rec.EventType != KEY_EVENT)
             {
                 continue;
             }
-
             if (!rec.Event.KeyEvent.bKeyDown && rec.Event.KeyEvent.wVirtualKeyCode != 0)
             {
                 continue;
@@ -162,7 +250,7 @@ namespace rogue
                 s_highSurrogate = wc;
                 continue;
             }
-            else if (wc >= 0xDC00 && wc <= 0xDFFF && s_highSurrogate != 0)
+            if (wc >= 0xDC00 && wc <= 0xDFFF && s_highSurrogate != 0)
             {
                 utf16[0] = s_highSurrogate;
                 utf16[1] = wc;
@@ -177,7 +265,9 @@ namespace rogue
             }
 
             char utf8[8]{};
-            const int utf8Len{ WideCharToMultiByte(CP_UTF8, 0, utf16, utf16Len, utf8, sizeof(utf8), nullptr, nullptr) };
+            const int utf8Len{
+                WideCharToMultiByte(CP_UTF8, 0, utf16, utf16Len, utf8, sizeof(utf8), nullptr, nullptr)
+            };
             if (utf8Len <= 0) continue;
 
             WORD repeat{ rec.Event.KeyEvent.wRepeatCount };
@@ -195,24 +285,125 @@ namespace rogue
                 }
             }
         }
-
         return totalBytes;
 #else
-        struct pollfd pfd{};
+        size_t totalBytes{ 0ULL };
+        pollfd pfd{};
         pfd.fd = STDIN_FILENO;
         pfd.events = POLLIN;
 
-        const int pollResult{ poll(&pfd, 1, timeoutMs) };
-        if (pollResult > 0 && (pfd.revents & POLLIN))
+        while (totalBytes < maxBytes)
         {
-            const ssize_t bytesRead{ ::read(STDIN_FILENO, buffer, maxBytes) };
-            if (bytesRead > 0) return static_cast<size_t>(bytesRead);
+            const int prc{ ::poll(&pfd, 1U, 0) };
+            if (prc < 0 && errno == EINTR)
+            {
+                continue;
+            }
+            if (prc <= 0 || (pfd.revents & POLLIN) == 0)
+            {
+                break;
+            }
+            const ssize_t n{ ::read(STDIN_FILENO, buffer + totalBytes, maxBytes - totalBytes) };
+            if (n < 0 && errno == EINTR)
+            {
+                continue;
+            }
+            if (n <= 0)
+            {
+                break;
+            }
+            totalBytes += static_cast<size_t>(n);
         }
-        return 0ULL;
+        return totalBytes;
+#endif
+    }
+
+    void writeRawStdout(const std::string_view seq) noexcept
+    {
+        if (seq.empty()) return;
+#ifdef _WIN32
+        HANDLE hOut{ GetStdHandle(STD_OUTPUT_HANDLE) };
+        if (hOut != INVALID_HANDLE_VALUE && hOut != nullptr)
+        {
+            size_t totalWritten{ 0ULL };
+            while (totalWritten < seq.size())
+            {
+                const size_t remaining{ seq.size() - totalWritten };
+                const DWORD chunk{ static_cast<DWORD>(remaining > 32768ULL ? 32768ULL : remaining) };
+                DWORD written{ 0 };
+                if (!WriteFile(hOut, seq.data() + totalWritten, chunk, &written, nullptr) || written == 0)
+                {
+                    break;
+                }
+                totalWritten += static_cast<size_t>(written);
+            }
+        }
+#else
+        size_t totalWritten{ 0ULL };
+        while (totalWritten < seq.size())
+        {
+            const ssize_t n{ ::write(STDOUT_FILENO, seq.data() + totalWritten, seq.size() - totalWritten) };
+            if (n < 0 && errno == EINTR)
+            {
+                continue;
+            }
+            if (n <= 0) break;
+            totalWritten += static_cast<size_t>(n);
+        }
+#endif
+    }
+
+    TerminalSize queryTerminalSize() noexcept
+    {
+#ifdef _WIN32
+        HANDLE hOut{ GetStdHandle(STD_OUTPUT_HANDLE) };
+        CONSOLE_SCREEN_BUFFER_INFO csbi{};
+        if (hOut != INVALID_HANDLE_VALUE && hOut != nullptr && GetConsoleScreenBufferInfo(hOut, &csbi))
+        {
+            const uint32_t cols{ static_cast<uint32_t>(csbi.srWindow.Right - csbi.srWindow.Left + 1) };
+            const uint32_t rows{ static_cast<uint32_t>(csbi.srWindow.Bottom - csbi.srWindow.Top + 1) };
+            if (rows > 0U && cols > 0U)
+            {
+                return TerminalSize{ rows, cols };
+            }
+        }
+        return TerminalSize{ 24U, 80U };
+#else
+        winsize ws{};
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_col > 0)
+        {
+            return TerminalSize{ static_cast<uint32_t>(ws.ws_row), static_cast<uint32_t>(ws.ws_col) };
+        }
+        if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_col > 0)
+        {
+            return TerminalSize{ static_cast<uint32_t>(ws.ws_row), static_cast<uint32_t>(ws.ws_col) };
+        }
+        return TerminalSize{ 24U, 80U };
 #endif
     }
 
 #ifdef _WIN32
+    void winCapsEscHookThreadProc(std::atomic<DWORD>* readyThreadId) noexcept
+    {
+        MSG msg{};
+        PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+        WinCapsEscSwap::s_hook = SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            &WinCapsEscSwap::hookProc,
+            GetModuleHandleW(nullptr),
+            0);
+        readyThreadId->store(GetCurrentThreadId(), std::memory_order_release);
+
+        if (!WinCapsEscSwap::s_hook) return;
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+        {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        UnhookWindowsHookEx(WinCapsEscSwap::s_hook);
+        WinCapsEscSwap::s_hook = nullptr;
+    }
+
     void WinCapsEscSwap::sendKey(const WORD vk, const bool keyUp) noexcept
     {
         INPUT in{};
@@ -264,21 +455,7 @@ namespace rogue
         try
         {
             std::atomic<DWORD> readyThreadId{ 0 };
-            m_thread = std::thread([&readyThreadId]() {
-                MSG msg{};
-                PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
-                s_hook = SetWindowsHookExW(WH_KEYBOARD_LL, hookProc, GetModuleHandleW(nullptr), 0);
-                readyThreadId.store(GetCurrentThreadId(), std::memory_order_release);
-
-                if (!s_hook) return;
-                while (GetMessageW(&msg, nullptr, 0, 0) > 0)
-                {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-                UnhookWindowsHookEx(s_hook);
-                s_hook = nullptr;
-            });
+            m_thread = std::thread(&winCapsEscHookThreadProc, &readyThreadId);
 
             while ((m_threadId = readyThreadId.load(std::memory_order_acquire)) == 0)
             {
@@ -314,7 +491,7 @@ namespace rogue
     }
 
 #ifdef _WIN32
-    BOOL WINAPI TerminalGuard::consoleCtrlHandler(DWORD ctrlType) noexcept
+    BOOL WINAPI TerminalGuard::consoleCtrlHandler(const DWORD ctrlType) noexcept
     {
         if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT || ctrlType == CTRL_CLOSE_EVENT)
         {
@@ -324,7 +501,7 @@ namespace rogue
         return FALSE;
     }
 #else
-    void TerminalGuard::signalCleanup(int sig) noexcept
+    void TerminalGuard::signalCleanup(const int sig) noexcept
     {
         if (instance()) instance()->restore();
         std::_Exit(128 + sig);
@@ -334,13 +511,13 @@ namespace rogue
     void TerminalGuard::enableCapsEscSwap() noexcept
     {
 #ifdef _WIN32
-        capsEscSwap.start();
+        m_capsEscSwap.start();
 #endif
     }
 
     void TerminalGuard::enable() noexcept
     {
-        if (active) return;
+        if (m_active) return;
         instance() = this;
 
 #ifdef _WIN32
@@ -348,36 +525,36 @@ namespace rogue
         _setmode(_fileno(stdout), _O_BINARY);
         setvbuf(stdout, nullptr, _IONBF, 0);
 
-        origStdIn = GetStdHandle(STD_INPUT_HANDLE);
-        origStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        m_origStdIn = GetStdHandle(STD_INPUT_HANDLE);
+        m_origStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
 
-        conIn = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        conOut = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        m_conIn = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        m_conOut = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
 
-        HANDLE hIn{ (conIn != INVALID_HANDLE_VALUE) ? conIn : origStdIn };
-        HANDLE hOut{ (conOut != INVALID_HANDLE_VALUE) ? conOut : origStdOut };
+        HANDLE hIn{ (m_conIn != INVALID_HANDLE_VALUE) ? m_conIn : m_origStdIn };
+        HANDLE hOut{ (m_conOut != INVALID_HANDLE_VALUE) ? m_conOut : m_origStdOut };
 
-        if (conIn != INVALID_HANDLE_VALUE) SetStdHandle(STD_INPUT_HANDLE, conIn);
-        if (conOut != INVALID_HANDLE_VALUE) SetStdHandle(STD_OUTPUT_HANDLE, conOut);
+        if (m_conIn != INVALID_HANDLE_VALUE) SetStdHandle(STD_INPUT_HANDLE, m_conIn);
+        if (m_conOut != INVALID_HANDLE_VALUE) SetStdHandle(STD_OUTPUT_HANDLE, m_conOut);
 
-        originalInCP = GetConsoleCP();
-        originalOutCP = GetConsoleOutputCP();
+        m_originalInCP = GetConsoleCP();
+        m_originalOutCP = GetConsoleOutputCP();
         SetConsoleCP(CP_UTF8);
         SetConsoleOutputCP(CP_UTF8);
 
-        if (hOut != INVALID_HANDLE_VALUE && hOut != nullptr && GetConsoleMode(hOut, &originalOutMode))
+        if (hOut != INVALID_HANDLE_VALUE && hOut != nullptr && GetConsoleMode(hOut, &m_originalOutMode))
         {
-            const DWORD preferredOut{ originalOutMode |
+            const DWORD preferredOut{ m_originalOutMode |
                                       ENABLE_PROCESSED_OUTPUT |
                                       ENABLE_VIRTUAL_TERMINAL_PROCESSING |
                                       DISABLE_NEWLINE_AUTO_RETURN };
             if (!SetConsoleMode(hOut, preferredOut))
             {
-                SetConsoleMode(hOut, originalOutMode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+                SetConsoleMode(hOut, m_originalOutMode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
             }
         }
 
-        if (hIn != INVALID_HANDLE_VALUE && hIn != nullptr && GetConsoleMode(hIn, &originalInMode))
+        if (hIn != INVALID_HANDLE_VALUE && hIn != nullptr && GetConsoleMode(hIn, &m_originalInMode))
         {
             const DWORD preferredIn{ ENABLE_EXTENDED_FLAGS |
                                      ENABLE_VIRTUAL_TERMINAL_INPUT |
@@ -386,8 +563,10 @@ namespace rogue
             {
                 if (!SetConsoleMode(hIn, ENABLE_EXTENDED_FLAGS | ENABLE_VIRTUAL_TERMINAL_INPUT))
                 {
-                    DWORD fallbackIn{ (originalInMode | ENABLE_EXTENDED_FLAGS | ENABLE_VIRTUAL_TERMINAL_INPUT) &
-                                      ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE) };
+                    const DWORD fallbackIn{
+                        (m_originalInMode | ENABLE_EXTENDED_FLAGS | ENABLE_VIRTUAL_TERMINAL_INPUT) &
+                        ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE)
+                    };
                     SetConsoleMode(hIn, fallbackIn);
                 }
             }
@@ -396,63 +575,97 @@ namespace rogue
 
         SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
 #else
-        tcgetattr(STDIN_FILENO, &originalTermios);
-        termios raw{ originalTermios };
-        raw.c_lflag &= ~static_cast<tcflag_t>(ECHO | ICANON | ISIG | IEXTEN);
-        raw.c_iflag &= ~static_cast<tcflag_t>(IXON | ICRNL);
-        tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+        if (tcgetattr(STDIN_FILENO, &m_originalTermios) == 0)
+        {
+            termios raw{ m_originalTermios };
+            raw.c_lflag &= ~static_cast<tcflag_t>(ECHO | ICANON | ISIG | IEXTEN);
+            raw.c_iflag &= ~static_cast<tcflag_t>(IXON | ICRNL);
+            tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+        }
 
-        std::signal(SIGINT, signalCleanup);
-        std::signal(SIGTERM, signalCleanup);
-        std::signal(SIGQUIT, signalCleanup);
-        std::signal(SIGWINCH, handleSigwinch);
+        struct sigaction saTerm{};
+        saTerm.sa_handler = signalCleanup;
+        sigemptyset(&saTerm.sa_mask);
+        saTerm.sa_flags = 0;
+        sigaction(SIGINT, &saTerm, nullptr);
+        sigaction(SIGTERM, &saTerm, nullptr);
+        sigaction(SIGQUIT, &saTerm, nullptr);
+
+        struct sigaction saWinch{};
+        saWinch.sa_handler = handleSigwinch;
+        sigemptyset(&saWinch.sa_mask);
+        saWinch.sa_flags = 0;
+        sigaction(SIGWINCH, &saWinch, nullptr);
 #endif
 
         writeRawStdout(kEnterSeq);
-        active = true;
+        m_active = true;
     }
 
     void TerminalGuard::restore() noexcept
     {
-        if (!active) return;
-        active = false;
+        if (!m_active)
+        {
+#ifdef _WIN32
+            m_capsEscSwap.stop();
+#endif
+            if (instance() == this)
+            {
+                instance() = nullptr;
+            }
+            return;
+        }
+        m_active = false;
 
         writeRawStdout(kExitSeq);
 
 #ifdef _WIN32
-        capsEscSwap.stop();
+        m_capsEscSwap.stop();
 
-        HANDLE hIn{ (conIn != INVALID_HANDLE_VALUE) ? conIn : origStdIn };
-        HANDLE hOut{ (conOut != INVALID_HANDLE_VALUE) ? conOut : origStdOut };
+        HANDLE hIn{ (m_conIn != INVALID_HANDLE_VALUE) ? m_conIn : m_origStdIn };
+        HANDLE hOut{ (m_conOut != INVALID_HANDLE_VALUE) ? m_conOut : m_origStdOut };
 
         if (hIn != INVALID_HANDLE_VALUE && hIn != nullptr)
         {
-            SetConsoleMode(hIn, originalInMode | ENABLE_EXTENDED_FLAGS);
+            SetConsoleMode(hIn, m_originalInMode | ENABLE_EXTENDED_FLAGS);
         }
         if (hOut != INVALID_HANDLE_VALUE && hOut != nullptr)
         {
-            SetConsoleMode(hOut, originalOutMode);
+            SetConsoleMode(hOut, m_originalOutMode);
         }
 
-        if (conIn != INVALID_HANDLE_VALUE)
+        if (m_conIn != INVALID_HANDLE_VALUE)
         {
-            SetStdHandle(STD_INPUT_HANDLE, origStdIn);
-            CloseHandle(conIn);
-            conIn = INVALID_HANDLE_VALUE;
+            SetStdHandle(STD_INPUT_HANDLE, m_origStdIn);
+            CloseHandle(m_conIn);
+            m_conIn = INVALID_HANDLE_VALUE;
         }
-        if (conOut != INVALID_HANDLE_VALUE)
+        if (m_conOut != INVALID_HANDLE_VALUE)
         {
-            SetStdHandle(STD_OUTPUT_HANDLE, origStdOut);
-            CloseHandle(conOut);
-            conOut = INVALID_HANDLE_VALUE;
+            SetStdHandle(STD_OUTPUT_HANDLE, m_origStdOut);
+            CloseHandle(m_conOut);
+            m_conOut = INVALID_HANDLE_VALUE;
         }
 
-        if (originalInCP != 0) SetConsoleCP(originalInCP);
-        if (originalOutCP != 0) SetConsoleOutputCP(originalOutCP);
+        if (m_originalInCP != 0) SetConsoleCP(m_originalInCP);
+        if (m_originalOutCP != 0) SetConsoleOutputCP(m_originalOutCP);
         SetConsoleCtrlHandler(consoleCtrlHandler, FALSE);
 #else
-        tcsetattr(STDIN_FILENO, TCSAFLUSH, &originalTermios);
+        if (::isatty(STDIN_FILENO) != 0)
+        {
+            tcsetattr(STDIN_FILENO, TCSAFLUSH, &m_originalTermios);
+        }
+
+        std::signal(SIGINT, SIG_DFL);
+        std::signal(SIGTERM, SIG_DFL);
+        std::signal(SIGQUIT, SIG_DFL);
+        std::signal(SIGWINCH, SIG_DFL);
 #endif
+
+        if (instance() == this)
+        {
+            instance() = nullptr;
+        }
     }
 
     TerminalGuard::~TerminalGuard()

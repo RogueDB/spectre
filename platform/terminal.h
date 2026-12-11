@@ -1,4 +1,5 @@
-#pragma once
+#ifndef PLATFORM_TERMINAL_H
+#define PLATFORM_TERMINAL_H
 
 #include <cstddef>
 #include <cstdint>
@@ -22,16 +23,57 @@ namespace rogue
 {
     struct TerminalSize
     {
-        uint32_t rows{ 0U };
-        uint32_t cols{ 0U };
+        uint32_t m_rows{ 0U };
+        uint32_t m_cols{ 0U };
     };
 
+    enum WakeReason : uint8_t
+    {
+        WakeNone   = 0U,
+        WakeInput  = 1U << 0U,
+        WakeAsync  = 1U << 1U,
+        WakeResize = 1U << 2U
+    };
+
+    class WakeSignal
+    {
+    public:
+        WakeSignal() noexcept;
+        ~WakeSignal();
+
+        WakeSignal(const WakeSignal&) = delete;
+        WakeSignal& operator=(const WakeSignal&) = delete;
+
+        void notify() noexcept;
+        void clear() noexcept;
+
+#ifdef _WIN32
+        [[nodiscard]] HANDLE nativeHandle() const noexcept { return m_event; }
+#else
+        [[nodiscard]] int nativeFd() const noexcept { return m_fd; }
+#endif
+
+    private:
+#ifdef _WIN32
+        HANDLE m_event{ nullptr };
+#else
+        int m_fd{ -1 };
+#endif
+    };
+
+#ifndef _WIN32
+    void handleSigwinch(int sig) noexcept;
+#endif
+
+    [[nodiscard]] uint8_t waitForTerminalOrWake(WakeSignal& wake) noexcept;
+    [[nodiscard]] size_t drainTerminalInput(char* buffer, size_t maxBytes) noexcept;
     void writeRawStdout(std::string_view seq) noexcept;
     [[nodiscard]] TerminalSize queryTerminalSize() noexcept;
-    [[nodiscard]] size_t readTerminalBytes(char* buffer, size_t maxBytes, int timeoutMs) noexcept;
     [[nodiscard]] bool consumeWindowResized() noexcept;
 
 #ifdef _WIN32
+    void winCapsEscHookThreadProc(std::atomic<DWORD>* readyThreadId) noexcept;
+
     struct WinCapsEscSwap
     {
         static inline std::atomic<HWND> s_targetWindow{ nullptr };
@@ -50,19 +92,19 @@ namespace rogue
     struct TerminalGuard
     {
 #ifdef _WIN32
-        HANDLE origStdIn{ INVALID_HANDLE_VALUE };
-        HANDLE origStdOut{ INVALID_HANDLE_VALUE };
-        HANDLE conIn{ INVALID_HANDLE_VALUE };
-        HANDLE conOut{ INVALID_HANDLE_VALUE };
-        DWORD originalInMode{ 0 };
-        DWORD originalOutMode{ 0 };
-        UINT originalInCP{ 0 };
-        UINT originalOutCP{ 0 };
-        WinCapsEscSwap capsEscSwap{};
+        HANDLE m_origStdIn{ INVALID_HANDLE_VALUE };
+        HANDLE m_origStdOut{ INVALID_HANDLE_VALUE };
+        HANDLE m_conIn{ INVALID_HANDLE_VALUE };
+        HANDLE m_conOut{ INVALID_HANDLE_VALUE };
+        DWORD m_originalInMode{ 0 };
+        DWORD m_originalOutMode{ 0 };
+        UINT m_originalInCP{ 0 };
+        UINT m_originalOutCP{ 0 };
+        WinCapsEscSwap m_capsEscSwap{};
 #else
-        termios originalTermios{};
+        termios m_originalTermios{};
 #endif
-        bool active{ false };
+        bool m_active{ false };
 
         static constexpr std::string_view kEnterSeq{
             "\033[?1049h"
@@ -94,3 +136,5 @@ namespace rogue
         ~TerminalGuard();
     };
 }
+
+#endif // PLATFORM_TERMINAL_H

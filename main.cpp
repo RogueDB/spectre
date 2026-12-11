@@ -1,378 +1,405 @@
-#include <algorithm>
 #include <array>
-#include <chrono>
-#include <cstdint>
-#include <optional>
+#include <filesystem>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
-#include "actor/input.h"
-#include "commands/editor_commands.h"
-#include "commands/menu_dispatch.h"
-#include "compositor/compositor.h"
-#include "compositor/session.h"
+#include "completion/completion_popup.h"
+#include "driver/boot_modes.h"
+#include "driver/terminal_modes.h"
+#include "input/input.h"
 #include "platform/terminal.h"
+#include "protocol/types.h"
+#include "state/editor_state.h"
+#include "view/compositor.h"
+#include "workers/worker_pool.h"
+#include "workspace/session.h"
+#include "workspace/workspace.h"
 
-namespace
+namespace rogue
 {
-    constexpr std::chrono::milliseconds kAnalysisIdleDelay{ 750 };
+    void executeChordSteps(
+        EditorState& state,
+        OutboxSet& outboxes,
+        const Mode*& activeMode,
+        ChordContext& chordCtx,
+        ActionRecipe steps,
+        const CommandArgs& args,
+        uint32_t& frameDamage,
+        bool& running);
+    void renderDirtyScene(Compositor& compositor, EditorState& state, const Mode& activeMode, uint32_t damage);
 
-    [[nodiscard]] constexpr bool canExecuteWithoutUserLease(const rogue::Action action) noexcept
+    void executeChordSteps(
+        EditorState& state,
+        OutboxSet& outboxes,
+        const Mode*& activeMode,
+        ChordContext& chordCtx,
+        const ActionRecipe steps,
+        const CommandArgs& args,
+        uint32_t& frameDamage,
+        bool& running)
     {
-        return action == rogue::Action::Quit ||
-               action == rogue::Action::RequestLease ||
-               action == rogue::Action::AgentTerminate ||
-               action == rogue::Action::AgentConfirm ||
-               action == rogue::Action::AgentDeny ||
-               action == rogue::Action::AgentReviewPanel ||
-               action == rogue::Action::AgentSettings;
-    }
-
-    void ensureWorkspaceIndexed(rogue::Workspace& ws)
-    {
-        if (ws.backgroundIndexer().workspaceRoot().empty())
+        for (const StepFn step : steps)
         {
-            ws.startSymbolIndexing(ws.activeDirectory());
-        }
-    }
-
-    [[nodiscard]] bool hasAnyTerminalBuffer(const rogue::Compositor& compositor) noexcept
-    {
-        for (const auto& wsPtr : compositor.m_workspaces)
-        {
-            if (!wsPtr) continue;
-            for (const rogue::Buffer* buf : wsPtr->m_openBuffers)
+            const StepOutcome out{ step(state, outboxes, args) };
+            frameDamage |= out.m_damage;
+            if(out.m_hotSwapMode != nullptr)
             {
-                if (buf && buf->isTerminalBuffer()) return true;
+                activeMode = out.m_hotSwapMode;
+                chordCtx.reset();
+            }
+
+            if(out.m_quit)
+            {
+                running = false;
+                break;
             }
         }
-        return false;
     }
 
-    void bulkInsertPasteChunk(rogue::Compositor& compositor, const std::string_view rawChunk)
+    void renderDirtyScene(Compositor& compositor, EditorState& state, const Mode& activeMode, const uint32_t damage)
     {
-        if (rawChunk.empty()) return;
+        if(damage == DamageNone) return;
 
-        rogue::Workspace& ws{ compositor.getActiveWorkspace() };
-        if (!ws.getLease().canUserEdit())
-        {
-            ws.requestUserControl();
-            return;
-        }
+        Workspace& ws{ activeWorkspace(state.m_workspaces) };
+        std::vector<const Window*> windowsByZ{};
+        prepareWorkspaceRenderScene(ws, windowsByZ, damage);
 
-        rogue::Window& win{ ws.getActiveWindow() };
-        rogue::Buffer& buf{ win.getDocument() };
-        if (buf.isTerminalBuffer())
-        {
-            (void)ws.sendTerminalText(buf, rawChunk);
-            return;
-        }
+        const CursorHighlight cursorHl{ computeActiveCursorHighlight(ws, activeMode.m_cursorColor) };
 
-        if (ws.isCompletionPopupActive()) ws.dismissCompletionPopup();
-        if (!ws.m_pendingEdit.m_active || ws.m_pendingEdit.m_buffer != &buf)
+        if(const Window* activeWin{ findWorkspaceWindowConst(ws, ws.m_activeWindowId) })
         {
-            ws.beginEditCapture(buf, static_cast<uint32_t>(win.m_cursorIndex), { 'i' });
-        }
-
-        std::string normalized;
-        normalized.reserve(rawChunk.size());
-        for (size_t i{ 0ULL }; i < rawChunk.size(); ++i)
-        {
-            const unsigned char ch{ static_cast<unsigned char>(rawChunk[i]) };
-            if (ch == '\r')
+            if(const Buffer* activeBuf{ findWorkspaceBufferConst(ws, activeWin->m_bufferId) })
             {
-                normalized.push_back('\n');
-                if ((i + 1ULL) < rawChunk.size() && rawChunk[i + 1ULL] == '\n') ++i;
-            }
-            else if (ch == '\n' || ch == '\t' || ch >= 0x20U)
-            {
-                if (ch != 0x7FU) normalized.push_back(static_cast<char>(ch));
+                state.m_completionPopup.m_parameterHints.syncWithBufferAndCursor(
+                    activeBuf->m_id,
+                    activeBuf->m_data,
+                    activeWin->m_cursorIndex);
             }
         }
 
-        if (normalized.empty()) return;
+        if(cursorHl.m_visible && !state.m_menu.m_surface.m_visible && !state.m_menu.m_graphSurface.m_visible)
+        {
+            const uint32_t topY{ compositor.contentTopRow() };
+            const uint32_t areaH{ compositor.contentHeight() };
+            const bool hasCompletionPopup{
+                state.m_completionPopup.m_active && !state.m_completionPopup.m_result.m_items.empty()
+            };
 
-        const size_t pos{ std::min(win.m_cursorIndex, buf.m_data.logicalSize()) };
-        buf.m_data.moveCursor(pos);
-        buf.m_data.insert(normalized);
-        win.m_cursorIndex = pos + normalized.size();
-        buf.m_data.moveCursor(win.m_cursorIndex);
-        buf.recordEditDelta(pos, 0ULL, normalized.size());
-        buf.markModified();
+            // 1. Auto-complete suggestions: below the line being typed on
+            if(hasCompletionPopup)
+            {
+                size_t maxContentWidth{ 28ULL };
+                for (const CompletionItem& item : state.m_completionPopup.m_result.m_items)
+                {
+                    const size_t w{ 12ULL + item.m_label.size() + item.m_detail.size() };
+                    if(w > maxContentWidth) maxContentWidth = w;
+                }
+
+                const PopupRect rect{ computeCompletionPopupRect(
+                    cursorHl.m_screenCol,
+                    cursorHl.m_screenRow + 1U,
+                    0U,
+                    topY,
+                    compositor.m_columns,
+                    areaH,
+                    state.m_completionPopup.m_result.m_items.size(),
+                    maxContentWidth,
+                    state.m_completionPopup.m_maxVisibleRows) };
+
+                if(rect.m_width > 0U && rect.m_height > 0U)
+                {
+                    state.m_completionPopup.m_growUpward = rect.m_growUpward;
+                    renderCompletionPopupBuffer(
+                        state.m_completionPopup,
+                        rect.m_width,
+                        rect.m_height,
+                        state.m_completionPopupBuf);
+
+                    Window& w{ state.m_completionPopupWin };
+                    w.setBounds(rect.m_x, rect.m_y, rect.m_width, rect.m_height, 1U);
+                    w.m_showHeader = false;
+                    w.m_gutterWidth = 0U;
+
+                    w.m_scrollOffset = 0U;
+                    w.render(state.m_completionPopupBuf, false, false);
+                    windowsByZ.push_back(&w);
+                }
+            }
+
+            // 2. Function definition (parameter hint): above the line while inside '()'
+            if(const ParameterHintFrame* hint{ state.m_completionPopup.m_parameterHints.activeFrame() })
+            {
+                const uint32_t rowsAbove{ (cursorHl.m_screenRow > topY) ? (cursorHl.m_screenRow - topY) : 0U };
+                PopupRect rect{ computeParameterHintPopupRect(
+                    *hint,
+                    cursorHl.m_screenCol,
+                    cursorHl.m_screenRow,
+                    0U,
+                    topY,
+                    compositor.m_columns,
+                    areaH) };
+
+                if(rowsAbove > 0U)
+                {
+                    rect.m_height = std::min(rect.m_height, rowsAbove);
+                    rect.m_y = cursorHl.m_screenRow - rect.m_height;
+                }
+                else if(!hasCompletionPopup && (cursorHl.m_screenRow + 1U) < (topY + areaH))
+                {
+                    rect.m_y = cursorHl.m_screenRow + 1U;
+                    rect.m_height = std::min(rect.m_height, (topY + areaH) - rect.m_y);
+                }
+                else
+                {
+                    rect.m_width = 0U;
+                    rect.m_height = 0U;
+                }
+
+                if(rect.m_width > 0U && rect.m_height > 0U)
+                {
+                    renderParameterHintPopupBuffer(*hint, rect.m_width, rect.m_height, state.m_paramHintBuf);
+
+                    Window& w{ state.m_paramHintWin };
+                    w.setBounds(rect.m_x, rect.m_y, rect.m_width, rect.m_height, 2U);
+                    w.m_showHeader = false;
+                    w.m_gutterWidth = 0U;
+
+                    w.m_scrollOffset = 0U;
+                    w.render(state.m_paramHintBuf, false, false);
+                    windowsByZ.push_back(&w);
+                }
+            }
+        }
+
+        std::vector<WorkspaceTabView> tabs{};
+        buildWorkspaceTabViews(state.m_workspaces, tabs);
+
+        const FrameSceneView scene{
+            .m_workspaces = tabs,
+            .m_activeWorkspaceIndex = state.m_workspaces.m_activeIndex,
+            .m_windowsByZ = windowsByZ,
+            .m_separators = ws.m_separators,
+            .m_cursor = cursorHl,
+            .m_activeMenu = state.m_menu.m_surface.m_visible ? &state.m_menu.m_surface : nullptr,
+            .m_activeGraphMenu = state.m_menu.m_graphSurface.m_visible ? &state.m_menu.m_graphSurface : nullptr
+        };
+
+        compositor.presentFrame(scene, damage);
     }
 }
 
-int main(int argc, char* argv[])
+int main()
 {
-    std::optional<bool> cliSwapCaps{ std::nullopt };
-    for (int i{ 1 }; i < argc; ++i)
+    using namespace rogue;
+
+    TerminalGuard term{};
+    term.enable();
+
+    WakeSignal asyncWake{};
+    Compositor compositor{};
+    EditorState state{};
+    InboxSet inboxes{};
+
+    OutboxSet outboxes{};
+
+    state.m_termSize = queryTerminalSize();
+    compositor.resize(state.m_termSize.m_rows, state.m_termSize.m_cols);
+
+    const std::filesystem::path rootSessionPath{ kDefaultSessionRelativePath };
+    const SessionLoadResult loadRes{ loadSessionFromDisk(
+        state.m_workspaces,
+        rootSessionPath,
+        0U,
+        compositor.contentTopRow(),
+        compositor.m_columns,
+        compositor.contentHeight()) };
+
+    state.m_swapCapsEsc = loadRes.m_swapCapsEsc;
+    if(state.m_swapCapsEsc)
     {
-        const std::string_view arg{ argv[i] };
-        if (arg == "--swap-caps")
+        term.enableCapsEscSwap();
+    }
+
+    WorkerPool workers{
+        inboxes,
+        asyncWake,
+        activeWorkspaceConst(state.m_workspaces).m_activeDirectory
+    };
+    workers.start();
+
+    // Queue initial async syntax highlighting & metrics pass for all visible restored buffers
+    for (const Workspace& ws : state.m_workspaces.m_workspaces)
+    {
+        for (const Buffer& buf : ws.m_buffers)
         {
-            cliSwapCaps = true;
-        }
-        else if (arg == "--no-swap")
-        {
-            cliSwapCaps = false;
-        }
-    }
-
-    rogue::TerminalGuard termGuard;
-    termGuard.enable();
-
-    rogue::Compositor compositor{};
-    rogue::Buffer scratchPreview{};
-    compositor.getActiveWorkspace().populateDefaultHelpBuffer();
-
-    rogue::Session session{ rogue::Session::kDefaultFileName };
-    const rogue::SessionLoadResult loadResult{ session.load(compositor) };
-
-    if (cliSwapCaps.has_value())
-    {
-        session.m_swapCapsEsc = *cliSwapCaps;
-    }
-    if (session.m_swapCapsEsc)
-    {
-        termGuard.enableCapsEscSwap();
-    }
-
-    rogue::Workspace& initWs{ compositor.getActiveWorkspace() };
-    if (initWs.getDefaultBuffer().m_data.empty())
-    {
-        initWs.populateDefaultHelpBuffer();
-    }
-    compositor.getUser().syncTagsWithBuffers(initWs.m_openBuffers, &initWs.getDefaultBuffer());
-
-    for (const auto& wsPtr : compositor.m_workspaces)
-    {
-        if (wsPtr)
-        {
-            ensureWorkspaceIndexed(*wsPtr);
-        }
-    }
-
-    compositor.startAsyncRepoAnalysis();
-
-    if (!loadResult.m_warnings.empty())
-    {
-        rogue::Session::presentWarningsPopup(compositor, loadResult.m_warnings);
-    }
-
-    rogue::TerminalSize size{ rogue::queryTerminalSize() };
-    compositor.resize(size.rows, size.cols);
-    compositor.getActiveWorkspace().calculateLayout(
-        0U, compositor.contentTopRow(), compositor.m_columns, compositor.contentHeight());
-    compositor.getActiveWorkspace().renderWindows();
-    compositor.compositeAndPresent();
-
-    bool needsRender{ false };
-    bool running{ true };
-    std::array<char, 4096> inputBuffer{};
-    std::string pendingInput{};
-    auto lastInputTime{ std::chrono::steady_clock::now() };
-
-    while (running)
-    {
-        if (rogue::consumeWindowResized())
-        {
-            const rogue::TerminalSize currentSize{ rogue::queryTerminalSize() };
-            if (currentSize.rows != size.rows || currentSize.cols != size.cols)
+            if(!buf.m_isColdEvicted && buf.m_language != Language::None)
             {
-                size = currentSize;
-                compositor.resize(size.rows, size.cols);
-                needsRender = true;
+                outboxes.m_analysis.push_back(AnalysisRequest{ .m_kind = AnalysisRequestKind::ParseBufferDelta, .m_workspaceId = ws.m_id, .m_bufferId = buf.m_id, .m_revision = buf.m_revision, .m_language = buf.m_language, .m_rootDir = ws.m_activeDirectory, .m_filePath = buf.m_filePath, .m_sourceSnapshot = buf.m_data.toString() });
             }
         }
+    }
+    workers.submitOutboxes(outboxes);
 
-        const int readTimeoutMs{
-            (!needsRender &&
-             !compositor.getUser().m_input.isInBracketedPaste() &&
-             !compositor.getRepoAnalysis().m_dirty &&
-             !compositor.isRepoAnalysisRunning() &&
-             !hasAnyTerminalBuffer(compositor) &&
-             !(compositor.getActiveWorkspace().getLease().canAgentEdit() && compositor.getActiveWorkspace().getAgent()))
-                ? 250
-                : 16
-        };
+    const Mode* activeMode{ &kNormalMode };
+    ChordContext chordCtx{};
 
-        const size_t bytesRead{ rogue::readTerminalBytes(inputBuffer.data(), inputBuffer.size(), readTimeoutMs) };
-        if (bytesRead > 0ULL)
+    renderDirtyScene(compositor, state, *activeMode, DamageFull);
+
+    std::string pendingBytes{};
+    std::array<char, 4096> readBuf{};
+
+    for(bool running{ true }; running; )
+    {
+        const uint8_t wakeMask{ waitForTerminalOrWake(asyncWake) };
+        uint32_t frameDamage{ DamageNone };
+
+        if((wakeMask & WakeResize) != 0U)
         {
-            lastInputTime = std::chrono::steady_clock::now();
-            pendingInput.append(inputBuffer.data(), bytesRead);
-            std::string_view sequence{ pendingInput };
-            rogue::User& user{ compositor.getUser() };
+            state.m_termSize = queryTerminalSize();
+            compositor.resize(state.m_termSize.m_rows, state.m_termSize.m_cols);
+            resizeWorkspaceSetViewport(
+                state.m_workspaces,
+                0U,
+                compositor.contentTopRow(),
+                compositor.m_columns,
+                compositor.contentHeight());
+            frameDamage |= DamageFull;
+        }
 
-            while (!sequence.empty() && running)
+        if((wakeMask & WakeInput) != 0U)
+        {
+            const size_t n{ drainTerminalInput(readBuf.data(), readBuf.size()) };
+            if(n > 0ULL)
             {
-                if (sequence.size() < 6ULL && sequence[0] == '\x1B')
-                {
-                    constexpr std::string_view kPasteStart{ "\033[200~" };
-                    constexpr std::string_view kPasteEnd{ "\033[201~" };
-                    if (kPasteStart.starts_with(sequence) || kPasteEnd.starts_with(sequence))
-                    {
-                        break;
-                    }
-                }
+                pendingBytes.append(readBuf.data(), n);
+                std::string_view view{ pendingBytes };
 
-                if (user.m_input.isInBracketedPaste() &&
-                    user.m_mode == rogue::Mode::Insert &&
-                    !compositor.getActiveWorkspace().getActiveWindow().hasMultipleCursors())
+                while(running && !view.empty())
                 {
-                    constexpr std::string_view kPasteEnd{ "\033[201~" };
-                    const size_t endPos{ sequence.find(kPasteEnd) };
-                    if (endPos != std::string_view::npos)
+                    const DecodedKey dk{ decodeNextKey(view, state.m_inBracketedPaste) };
+                    if(dk.m_status == DecodeStatus::NeedMoreBytes) break;
+
+                    if(dk.m_status != DecodeStatus::TokenReady) continue;
+
+                    const ResolvedRecipe rec{ activeMode->m_route(activeMode->m_map, chordCtx, dk.m_key) };
+                    if(!rec) continue;
+
+                    const Mode* modeBefore{ activeMode };
+                    const bool wasRecording{ state.m_isRecordingMacro };
+                    const bool skipRecord{ isNonRepeatableModeStep(rec.m_steps.front()) };
+
+                    executeChordSteps(
+                        state,
+                        outboxes,
+                        activeMode,
+                        chordCtx,
+                        rec.m_steps,
+                        rec.m_args,
+                        frameDamage,
+                        running);
+
+                    if(!skipRecord
+                        && !state.m_isReplayingMacro
+                        && activeMode != &kTerminalInsertMode
+                        && modeBefore != &kTerminalInsertMode
+                        && !state.m_menu.m_surface.m_visible
+                        && !state.m_menu.m_graphSurface.m_visible)
                     {
-                        if (endPos > 0ULL)
+                        if(wasRecording && state.m_isRecordingMacro)
                         {
-                            bulkInsertPasteChunk(compositor, sequence.substr(0ULL, endPos));
-                            sequence.remove_prefix(endPos);
-                            needsRender = true;
+                            MacroSlot& slot{ state.m_macros[state.m_activeMacroSlot] };
+                            slot.m_chords.push_back(RecordedChord{ rec.m_steps, rec.m_args });
+                            slot.m_stepLabels.emplace_back(modeBefore->m_name);
+                        }
+
+                        if(modeBefore == &kInsertMode)
+                        {
+                            state.m_lastRepeatableAction.push_back(RecordedChord{ rec.m_steps, rec.m_args });
+                        }
+                        else if(activeMode == &kInsertMode)
+                        {
+                            state.m_lastRepeatableAction.clear();
+                            state.m_lastRepeatableAction.push_back(RecordedChord{ rec.m_steps, rec.m_args });
+                            state.m_lastRepeatWasMacro = false;
+                        }
+                        else if(rec.m_args.m_op != OperatorKind::None
+                            || rec.m_args.m_count > 1U
+                            || rec.m_steps.front() == &stepDeleteCharAt
+                            || rec.m_steps.front() == &stepDeleteCharBehind
+                            || rec.m_steps.front() == &stepDeleteLine
+                            || rec.m_steps.front() == &stepPasteAfter
+                            || rec.m_steps.front() == &stepPasteBefore
+                            || rec.m_steps.front() == &stepVisualDelete
+                            || rec.m_steps.front() == &stepVisualPaste)
+                        {
+                            state.m_lastRepeatableAction.clear();
+                            state.m_lastRepeatableAction.push_back(RecordedChord{ rec.m_steps, rec.m_args });
+                            state.m_lastRepeatWasMacro = false;
                         }
                     }
-                    else
+
+                    if(state.m_pendingReplayCount > 0U && !state.m_isReplayingMacro)
                     {
-                        size_t safeLen{ sequence.size() };
-                        const size_t tailCheck{ std::min<size_t>(sequence.size(), kPasteEnd.size() - 1ULL) };
-                        for (size_t k{ tailCheck }; k > 0ULL; --k)
+                        const uint32_t reps{ state.m_pendingReplayCount };
+                        const bool useMacro{ state.m_pendingReplayIsMacro };
+                        state.m_pendingReplayCount = 0U;
+
+                        const std::vector<RecordedChord> chords{
+                            useMacro
+                                ? state.m_macros[state.m_activeMacroSlot].m_chords
+                                : state.m_lastRepeatableAction
+                        };
+
+                        state.m_isReplayingMacro = true;
+                        for(uint32_t r{ 0U }; r < reps && running; ++r)
                         {
-                            if (kPasteEnd.starts_with(sequence.substr(sequence.size() - k)))
+                            for (const RecordedChord& ch : chords)
                             {
-                                safeLen = sequence.size() - k;
-                                break;
+                                if(!running) break;
+
+                                executeChordSteps(
+                                    state,
+                                    outboxes,
+                                    activeMode,
+                                    chordCtx,
+                                    ch.m_steps,
+                                    ch.m_args,
+                                    frameDamage,
+                                    running);
                             }
                         }
-
-                        if (safeLen > 0ULL)
-                        {
-                            bulkInsertPasteChunk(compositor, sequence.substr(0ULL, safeLen));
-                            sequence.remove_prefix(safeLen);
-                            needsRender = true;
-                        }
-                        break;
+                        state.m_isReplayingMacro = false;
                     }
                 }
 
-                rogue::Mode effectiveMode{ user.m_mode };
-                if (user.m_mode == rogue::Mode::Menu)
-                {
-                    if (compositor.m_graphMenuOpen)
-                    {
-                        effectiveMode = compositor.m_graphMenu.m_filterMode ? rogue::Mode::Insert : rogue::Mode::Menu;
-                    }
-                    else
-                    {
-                        effectiveMode = (compositor.getActiveMenu().m_model.m_mode == rogue::InputMode::Insert)
-                            ? rogue::Mode::Insert
-                            : rogue::Mode::Normal;
-                    }
-                }
-
-                const size_t prevSize{ sequence.size() };
-                const rogue::MultiCommand command{ user.m_input.parse(sequence, effectiveMode) };
-
-                if (command.m_action == rogue::Action::Quit)
-                {
-                    user.m_macros.stopRecording();
-                    needsRender = true;
-                }
-
-                if (command.m_action != rogue::Action::None)
-                {
-                    needsRender = true;
-                    if (user.m_mode == rogue::Mode::Menu)
-                    {
-                        rogue::handleMenuCommand(compositor, command, scratchPreview);
-                    }
-                    else
-                    {
-                        rogue::Workspace& ws{ compositor.getActiveWorkspace() };
-                        if (ws.getLease().canUserEdit() || canExecuteWithoutUserLease(command.m_action))
-                        {
-                            rogue::executeEditorCommand(compositor, command, running, scratchPreview);
-                        }
-                        else
-                        {
-                            ws.requestUserControl();
-                        }
-                    }
-                }
-
-                if (sequence.size() == prevSize)
-                {
-                    sequence.remove_prefix(1ULL);
-                }
+                pendingBytes.erase(0ULL, pendingBytes.size() - view.size());
             }
-
-            pendingInput.assign(sequence.data(), sequence.size());
         }
 
-        // Re-fetch active workspace after input handling (commands may have created/closed/switched workspaces)
-        rogue::Workspace& activeWorkspace{ compositor.getActiveWorkspace() };
-        ensureWorkspaceIndexed(activeWorkspace);
-
-        if (activeWorkspace.getLease().canAgentEdit() && activeWorkspace.getAgent())
+        if((wakeMask & WakeAsync) != 0U || !state.m_terminals.empty())
         {
-            rogue::Agent* agent{ activeWorkspace.getAgent() };
-            if (activeWorkspace.getLease().isReturnRequested() || !agent->hasPendingWork())
-            {
-                activeWorkspace.completeAgentHandBack();
-            }
-            else
-            {
-                agent->stepOneEdit();
-            }
-            needsRender = true;
+            frameDamage |= drainLiveTerminalSessions(state, activeMode == &kTerminalInsertMode);
+            frameDamage |= applyAsyncInboxUpdates(state, inboxes, outboxes);
         }
 
-        if (!compositor.getUser().m_input.isInBracketedPaste())
+        enrichAndCoalesceOutboxes(state, outboxes);
+        workers.submitOutboxes(outboxes);
+        workers.syncWatchedTerminalPipes(state);
+
+        if(frameDamage != DamageNone && running)
         {
-            for (auto& wsPtr : compositor.m_workspaces)
-            {
-                if (wsPtr && wsPtr->pollTerminals())
-                {
-                    needsRender = true;
-                }
-            }
-
-            if (compositor.pollAsyncRepoAnalysis())
-            {
-                needsRender = true;
-            }
-
-            if (bytesRead == 0ULL &&
-                compositor.getRepoAnalysis().m_dirty &&
-                !compositor.isRepoAnalysisRunning())
-            {
-                const auto now{ std::chrono::steady_clock::now() };
-                if ((now - lastInputTime) >= kAnalysisIdleDelay)
-                {
-                    compositor.startAsyncRepoAnalysis();
-                }
-            }
-
-            session.tickAutosave(compositor);
-            if (needsRender)
-            {
-                compositor.getActiveWorkspace().renderWindows();
-                compositor.compositeAndPresent();
-                needsRender = false;
-            }
+            renderDirtyScene(compositor, state, *activeMode, frameDamage);
         }
     }
 
-    for (const auto& wsPtr : compositor.m_workspaces)
-    {
-        if (!wsPtr) continue;
-        if (wsPtr->m_pendingEdit.m_active && wsPtr->m_pendingEdit.m_buffer)
-        {
-            wsPtr->commitEditCapture(*wsPtr->m_pendingEdit.m_buffer);
-        }
-        wsPtr->autoSaveAllBuffers();
-        (void)rogue::Session::saveWorkspace(*wsPtr);
-    }
+    workers.stop();
 
-    (void)session.save(compositor);
+    const SessionSnapshot exitSnapshot{
+        captureSessionSnapshot(state.m_workspaces, rootSessionPath, state.m_swapCapsEsc)
+    };
+    (void)writeSessionSnapshotToDisk(exitSnapshot);
+
     return 0;
 }

@@ -1,404 +1,312 @@
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "document/appearance.h"
 #include "document/buffer.h"
+#include "protocol/types.h"
 #include "view/graph_menu_model.h"
 #include "view/graph_menu_view.h"
+#include "view/menu_view.h"
 #include "view/view_buffer.h"
 
-namespace
+namespace rogue
 {
-    [[nodiscard]] rogue::ViewBuffer makeFilledView(
-        const uint32_t cols,
-        const uint32_t rows,
-        const char32_t fillChar = U'#',
-        const uint32_t fg = 0x112233U,
-        const uint32_t bg = 0x445566U)
+    namespace
     {
-        rogue::ViewBuffer vb{};
-        const uint32_t total{ cols * rows };
-        vb.resize(total);
-        for (uint32_t i{ 0U }; i < total; ++i)
+        [[nodiscard]] Buffer makeBuffer(const std::string_view text)
         {
-            vb.m_codepoints[i] = fillChar;
-            vb.m_foreground[i] = fg;
-            vb.m_background[i] = bg;
+            Buffer buf{};
+            buf.m_id = 1U;
+            if(!text.empty())
+            {
+                buf.m_data.insert(text);
+                buf.m_data.moveCursor(0ULL);
+            }
+
+            return buf;
         }
-        return vb;
-    }
 
-    [[nodiscard]] bool isBoldAt(
-        const rogue::ViewBuffer& vb,
-        const uint32_t cols,
-        const uint32_t row,
-        const uint32_t col) noexcept
-    {
-        const uint32_t idx{ (row * cols) + col };
-        const size_t word{ static_cast<size_t>(idx) >> 6ULL };
-        const uint64_t mask{ 1ULL << (idx & 63U) };
-        return word < vb.m_bold.size() && (vb.m_bold[word] & mask) != 0ULL;
-    }
-
-    [[nodiscard]] std::string extractAsciiRow(
-        const rogue::ViewBuffer& vb,
-        const uint32_t cols,
-        const uint32_t row,
-        const uint32_t startCol,
-        const uint32_t width)
-    {
-        std::string out{};
-        out.reserve(width);
-        for (uint32_t c{ 0U }; c < width; ++c)
+        [[nodiscard]] ViewBuffer makeViewBuffer(const uint32_t cols, const uint32_t rows)
         {
-            const uint32_t idx{ (row * cols) + startCol + c };
-            if (idx >= vb.m_codepoints.size()) break;
-            const char32_t cp{ vb.m_codepoints[idx] };
-            out.push_back((cp >= 32U && cp < 127U) ? static_cast<char>(cp) : '?');
+            ViewBuffer vb{};
+            vb.resize(static_cast<size_t>(cols) * static_cast<size_t>(rows));
+            return vb;
         }
-        return out;
-    }
 
-    [[nodiscard]] rogue::GraphRow makeRow(
-        const uint64_t nodeId,
-        std::string revId,
-        std::string rail,
-        std::string summary,
-        const bool isCurrent = false,
-        const bool selected = false)
-    {
-        rogue::GraphRow row{};
-        row.m_nodeId = nodeId;
-        row.m_fileKey = "src/main.cpp";
-        row.m_revisionId = std::move(revId);
-        row.m_graphRail = std::move(rail);
-        row.m_summary = std::move(summary);
-        row.m_isCurrent = isCurrent;
-        row.m_selected = selected;
-        return row;
-    }
-} // namespace
-
-// -----------------------------------------------------------------------------
-// 1. Guard Conditions & Minimum/Undersized Geometry
-// -----------------------------------------------------------------------------
-
-TEST(GraphMenuViewTest, RejectsInvalidAndBelowMinimumGeometryWithoutMutatingBuffer)
-{
-    rogue::GraphMenuModel model{};
-    model.m_title = "History";
-
-    // Zero screen dimensions
-    {
-        rogue::ViewBuffer vb{ makeFilledView(30U, 10U) };
-        rogue::renderGraphMenu(model, vb, 0U, 10U, 0U, 0U, 20U, 6U);
-        rogue::renderGraphMenu(model, vb, 30U, 0U, 0U, 0U, 20U, 6U);
-        EXPECT_EQ(vb.m_codepoints[0], U'#');
-    }
-
-    // Width == 19 (just below min 20) and Height == 5 (just below min 6)
-    {
-        rogue::ViewBuffer vb{ makeFilledView(40U, 12U) };
-        rogue::renderGraphMenu(model, vb, 40U, 12U, 0U, 0U, 19U, 6U);
-        rogue::renderGraphMenu(model, vb, 40U, 12U, 0U, 0U, 20U, 5U);
-        for (const char32_t cp : vb.m_codepoints)
+        [[nodiscard]] AsyncGraphRow makeGraphRow(
+            const uint64_t nodeId,
+            const std::string_view summary,
+            const bool isCurrent = false,
+            const bool isRoot = false,
+            const bool selected = false,
+            const std::string_view graphRail = "* ",
+            const std::string_view connectorRail = "")
         {
-            EXPECT_EQ(cp, U'#');
+            AsyncGraphRow row{};
+            row.m_nodeId = nodeId;
+            row.m_fileKey = "src/main.cpp";
+            row.m_revisionId = "rev" + std::to_string(nodeId);
+
+            row.m_graphRail = std::string{ graphRail };
+            row.m_connectorRail = std::string{ connectorRail };
+            row.m_summary = std::string{ summary };
+            row.m_isCurrent = isCurrent;
+
+            row.m_isRoot = isRoot;
+            row.m_selected = selected;
+            return row;
         }
     }
 
-    // 4-arg overload on tiny screens (cols <= 4, rows <= 2, or centered size < 20x6)
+    // =========================================================================
+    // 1. Leaf Helpers: blitGraphUtf8Span, classifyGraphPreviewLine & Backgrounds
+    // =========================================================================
+
+    TEST(GraphMenuViewHelpersTest, BlitGraphUtf8SpanBoundsUnicodeAndRails)
     {
-        rogue::ViewBuffer vb{ makeFilledView(23U, 7U) };
-        rogue::renderGraphMenu(model, vb, 4U, 2U);   // width=4 < 20, height=2 < 6
-        rogue::renderGraphMenu(model, vb, 23U, 7U);  // width=19 < 20, height=5 < 6
-        for (const char32_t cp : vb.m_codepoints)
-        {
-            EXPECT_EQ(cp, U'#');
-        }
-    }
+        constexpr uint32_t kCols{ 20U };
+        constexpr uint32_t kRows{ 6U };
+        ViewBuffer vb{ makeViewBuffer(kCols, kRows) };
 
-    // Undersized ViewBuffer (empty backing arrays) must not crash
-    {
-        rogue::ViewBuffer emptyVb{};
-        rogue::renderGraphMenu(model, emptyVb, 80U, 24U, 0U, 0U, 60U, 16U);
-        EXPECT_TRUE(emptyVb.m_codepoints.empty());
-    }
-}
+        // Out-of-bounds row, startCol >= colLimit, empty text, and 0x0 buffer
+        EXPECT_EQ(blitGraphUtf8Span(vb, kCols, kRows, kRows, 0U, "abc", FOREGROUND, BACKGROUND, false, kCols), 0U);
+        EXPECT_EQ(blitGraphUtf8Span(vb, kCols, kRows, 0U, 10U, "abc", FOREGROUND, BACKGROUND, false, 10U), 10U);
+        EXPECT_EQ(blitGraphUtf8Span(vb, kCols, kRows, 0U, 2U, "", FOREGROUND, BACKGROUND, false, kCols), 2U);
 
-TEST(GraphMenuViewTest, ExactMinimumDimensionsRenderAllRegionsCleanly)
-{
-    constexpr uint32_t kCols{ 20U };
-    constexpr uint32_t kRows{ 6U };
-    rogue::ViewBuffer vb{ makeFilledView(kCols, kRows) };
+        ViewBuffer emptyVb{};
+        EXPECT_EQ(blitGraphUtf8Span(emptyVb, 0U, 0U, 0U, 0U, "abc", FOREGROUND, BACKGROUND, false, 10U), 0U);
 
-    rogue::GraphMenuModel model{};
-    model.m_title = "H";
-    model.m_fileKey = "a.cpp";
-    model.m_rows.push_back(makeRow(1ULL, "abcd", "@ ", "edit", true, false));
-
-    rogue::renderGraphMenu(model, vb, kCols, kRows, 0U, 0U, 20U, 6U);
-
-    // leftWidth = 10, sepCol = 10, topSepY = 2, bottomSepY = 4, listStartY = 3, statusY = 5
-    EXPECT_EQ(vb.m_codepoints[2U * kCols + 0U], U'-');
-    EXPECT_EQ(vb.m_codepoints[2U * kCols + 10U], U'+');
-    EXPECT_EQ(vb.m_codepoints[3U * kCols + 10U], U'|');
-    EXPECT_EQ(vb.m_codepoints[4U * kCols + 10U], U'+');
-    EXPECT_EQ(vb.m_codepoints[4U * kCols + 19U], U'-');
-    EXPECT_EQ(vb.m_foreground[3U * kCols + 10U], rogue::GUTTER_FOREGROUND);
-
-    // Single visible row at row 3 is rendered with cursor highlight
-    EXPECT_EQ(vb.m_codepoints[3U * kCols + 0U], U'>');
-    EXPECT_EQ(vb.m_background[3U * kCols + 0U], rogue::ACCENT_GREEN);
-    EXPECT_EQ(vb.m_background[5U * kCols + 0U], rogue::BAR_BACKGROUND);
-}
-
-// -----------------------------------------------------------------------------
-// 2. Four-Argument Overload Centering & Clipping Bounds
-// -----------------------------------------------------------------------------
-
-TEST(GraphMenuViewTest, FourArgOverloadCentersPopupAndPreservesOuterBorder)
-{
-    constexpr uint32_t kCols{ 80U };
-    constexpr uint32_t kRows{ 20U };
-    rogue::ViewBuffer vb{ makeFilledView(kCols, kRows, U'#') };
-
-    rogue::GraphMenuModel model{};
-    model.m_title = "Centered";
-    rogue::renderGraphMenu(model, vb, kCols, kRows);
-
-    // width = 76, height = 18, x = 2, y = 1
-    // Outer border rows (0 and 19) and outer columns (0, 1, 78, 79) remain untouched '#'
-    EXPECT_EQ(vb.m_codepoints[0U * kCols + 0U], U'#');
-    EXPECT_EQ(vb.m_codepoints[0U * kCols + 40U], U'#');
-    EXPECT_EQ(vb.m_codepoints[19U * kCols + 40U], U'#');
-    EXPECT_EQ(vb.m_codepoints[5U * kCols + 1U], U'#');
-    EXPECT_EQ(vb.m_codepoints[5U * kCols + 78U], U'#');
-
-    // Inside popup at (x=2, y=1) is cleared/rendered
-    EXPECT_NE(vb.m_codepoints[1U * kCols + 2U], U'#');
-    EXPECT_EQ(vb.m_codepoints[3U * kCols + 2U], U'-');
-    EXPECT_EQ(vb.m_codepoints[3U * kCols + (2U + 76U / 2U)], U'+');
-}
-
-TEST(GraphMenuViewTest, ClipsSafelyWhenPopupExtendsPastScreenBounds)
-{
-    constexpr uint32_t kCols{ 30U };
-    constexpr uint32_t kRows{ 10U };
-    rogue::ViewBuffer vb{ makeFilledView(kCols, kRows, U'#') };
-
-    rogue::GraphMenuModel model{};
-    model.m_title = "Clipped";
-    model.m_rows.push_back(makeRow(1ULL, "12345678", "@ ", "summary"));
-
-    // Starts near bottom-right corner and requests 40x12 (exceeds 30x10 screen)
-    rogue::renderGraphMenu(model, vb, kCols, kRows, 20U, 5U, 40U, 12U);
-
-    // Area before (x=20, y=5) stays untouched; visible slice is rendered without OOB access
-    EXPECT_EQ(vb.m_codepoints[4U * kCols + 25U], U'#');
-    EXPECT_EQ(vb.m_codepoints[5U * kCols + 19U], U'#');
-    EXPECT_EQ(vb.m_codepoints[7U * kCols + 20U], U'-');
-}
-
-// -----------------------------------------------------------------------------
-// 3. Header Badges, Filter Bar Modes & Status Bar Branches
-// -----------------------------------------------------------------------------
-
-TEST(GraphMenuViewTest, RendersTitleAndStatusBarBranches)
-{
-    constexpr uint32_t kCols{ 90U };
-    constexpr uint32_t kRows{ 12U };
-
-    // Case A: filterMode=false, empty query, empty statusMessage
-    {
-        rogue::ViewBuffer vb{ makeFilledView(kCols, kRows) };
-        rogue::GraphMenuModel model{};
-        model.m_title = "History @ abc123";
-        model.m_fileKey = "core.cpp";
-        model.m_filterMode = false;
-
-        rogue::renderGraphMenu(model, vb, kCols, kRows, 0U, 0U, kCols, kRows);
-
-        const std::string titleRow{ extractAsciiRow(vb, kCols, 0U, 0U, 45U) };
-        EXPECT_NE(titleRow.find("[History @ abc123]"), std::string::npos);
-        EXPECT_EQ(titleRow.find("[VERIFIED]"), std::string::npos);
-        EXPECT_EQ(vb.m_foreground[0U * kCols + 1U], rogue::ACCENT_BLUE);
-        EXPECT_TRUE(isBoldAt(vb, kCols, 0U, 1U));
-
-        const std::string filterRow{ extractAsciiRow(vb, kCols, 1U, 0U, kCols) };
-        EXPECT_NE(filterRow.find("[/]Filter: * | [Enter]Rewind"), std::string::npos);
-        EXPECT_EQ(vb.m_foreground[1U * kCols + 1U], rogue::MUTED_FOREGROUND);
-        EXPECT_EQ(vb.m_background[1U * kCols + 1U], rogue::BAR_BACKGROUND);
-        EXPECT_FALSE(isBoldAt(vb, kCols, 1U, 1U));
-
-        const std::string statusRow{ extractAsciiRow(vb, kCols, kRows - 1U, 0U, kCols) };
-        EXPECT_NE(statusRow.find("File: core.cpp | Nodes: 0"), std::string::npos);
-        EXPECT_EQ(vb.m_foreground[(kRows - 1U) * kCols + 1U], rogue::ACCENT_GREEN);
-        EXPECT_EQ(vb.m_background[(kRows - 1U) * kCols + 1U], rogue::BAR_BACKGROUND);
-        EXPECT_TRUE(isBoldAt(vb, kCols, kRows - 1U, 1U));
-    }
-
-    // Case B: filterMode=true, non-empty query, custom statusMessage
-    {
-        rogue::ViewBuffer vb{ makeFilledView(kCols, kRows) };
-        rogue::GraphMenuModel model{};
-        model.m_title = "History";
-        model.m_filterMode = true;
-        model.m_fileFilterQuery = "sess";
-        model.m_statusMessage = "Status updated.";
-
-        rogue::renderGraphMenu(model, vb, kCols, kRows, 0U, 0U, kCols, kRows);
-
-        const std::string titleRow{ extractAsciiRow(vb, kCols, 0U, 0U, 45U) };
-        EXPECT_NE(titleRow.find("[History]"), std::string::npos);
-        EXPECT_EQ(titleRow.find("[DRIFT LOCKED]"), std::string::npos);
-        EXPECT_EQ(vb.m_foreground[0U * kCols + 1U], rogue::ACCENT_BLUE);
-
-        const std::string filterRow{ extractAsciiRow(vb, kCols, 1U, 0U, kCols) };
-        EXPECT_NE(filterRow.find("[FILTER> sess_] |"), std::string::npos);
-        EXPECT_EQ(vb.m_foreground[1U * kCols + 1U], rogue::ACCENT_GREEN);
-        EXPECT_TRUE(isBoldAt(vb, kCols, 1U, 1U));
-
-        const std::string statusRow{ extractAsciiRow(vb, kCols, kRows - 1U, 0U, kCols) };
-        EXPECT_NE(statusRow.find("Status updated."), std::string::npos);
-        EXPECT_EQ(vb.m_foreground[(kRows - 1U) * kCols + 1U], rogue::ACCENT_GREEN);
-    }
-}
-
-// -----------------------------------------------------------------------------
-// 4. Left Pane: Empty State, Badges, Row Styling & Scroll Offset
-// -----------------------------------------------------------------------------
-
-TEST(GraphMenuViewTest, LeftPaneHandlesEmptyStateBadgesRowColorsAndScrolling)
-{
-    constexpr uint32_t kCols{ 100U };
-    constexpr uint32_t kRows{ 8U }; // maxVisible = 8 - 5 = 3 rows
-
-    // Empty rows -> "(no history entries)" + preview header without revision ID
-    {
-        rogue::ViewBuffer vb{ makeFilledView(kCols, kRows) };
-        rogue::GraphMenuModel model{};
-        model.m_title = "Empty";
-        model.m_showDiffPreview = true;
-        rogue::renderGraphMenu(model, vb, kCols, kRows, 0U, 0U, kCols, kRows);
-
-        EXPECT_NE(extractAsciiRow(vb, kCols, 3U, 0U, 50U).find("(no history entries)"), std::string::npos);
-        EXPECT_EQ(vb.m_foreground[3U * kCols + 2U], rogue::ACCENT_BLUE);
-
-        const std::string previewHdr{ extractAsciiRow(vb, kCols, 0U, 51U, 49U) };
-        EXPECT_NE(previewHdr.find("[Diff Preview]"), std::string::npos);
-        EXPECT_NE(extractAsciiRow(vb, kCols, 3U, 51U, 49U).find("(no preview)"), std::string::npos);
-    }
-
-    // 5 rows with cursor on index 4 (tests scrollOffset = 4 - 3 + 1 = 2 -> visible rows: 2, 3, 4)
-    {
-        rogue::ViewBuffer vb{ makeFilledView(kCols, kRows) };
-        rogue::GraphMenuModel model{};
-        model.m_title = "DAG";
-        model.m_showDiffPreview = false;
-        model.m_rows = {
-            makeRow(10ULL, "rev0", "* ", "scrolled_out_0"),
-            makeRow(11ULL, "rev1", "* ", "scrolled_out_1"),
-            makeRow(12ULL, "rev2", "@ ", "current_row", true, false),     // visible line 0 (row 3)
-            makeRow(13ULL, "rev3", "* ", "regular_row", false, true),     // visible line 1 (row 4)
-            makeRow(14ULL, "rev4", "* ", "cursor_row", false, true)       // visible line 2 (row 5)
+        // Normal ASCII + bold + clipping at colLimit
+        const uint32_t endCol{
+            blitGraphUtf8Span(vb, kCols, kRows, 1U, 2U, "HelloWorld", FOREGROUND, BACKGROUND, true, 7U)
         };
-        model.m_cursor = 4ULL;
-        model.m_anchorA = 13ULL;
-        model.m_anchorB = 14ULL;
+        EXPECT_EQ(endCol, 7U);
 
-        rogue::renderGraphMenu(model, vb, kCols, kRows, 0U, 0U, kCols, kRows);
+        EXPECT_EQ(vb.m_codepoints[1U * kCols + 2U], U'H');
+        EXPECT_EQ(vb.m_codepoints[1U * kCols + 6U], U'o');
 
-        const std::string vis0{ extractAsciiRow(vb, kCols, 3U, 0U, 50U) };
-        const std::string vis1{ extractAsciiRow(vb, kCols, 4U, 0U, 50U) };
-        const std::string vis2{ extractAsciiRow(vb, kCols, 5U, 0U, 50U) };
+        // Multi-byte UTF-8 + Unicode rail styling (root & cursor variants)
+        const uint32_t railEnd{
+            blitGraphUtf8Span(
+                vb,
+                kCols,
+                kRows,
+                2U,
+                0U,
+                "\xE2\x94\x82\xE2\x97\x8F rev",
+                FOREGROUND,
+                BACKGROUND,
+                false,
+                kCols,
+                true,
+                true,
+                true)
+        };
+        EXPECT_GT(railEnd, 0U);
 
-        // Row 2 (current, not cursor): yellow bold text on normal background
-        EXPECT_NE(vis0.find("  @ rev2 current_row"), std::string::npos);
-        EXPECT_EQ(vb.m_foreground[3U * kCols + 2U], rogue::ACCENT_YELLOW);
-        EXPECT_EQ(vb.m_background[3U * kCols + 0U], rogue::BACKGROUND);
-        EXPECT_TRUE(isBoldAt(vb, kCols, 3U, 2U));
+        EXPECT_LE(railEnd, kCols);
 
-        // Row 3 (selected + Anchor A, not cursor): regular foreground, not bold
-        EXPECT_NE(vis1.find("  * rev3 [*][A] regular_row"), std::string::npos);
-        EXPECT_EQ(vb.m_foreground[4U * kCols + 2U], rogue::FOREGROUND);
-        EXPECT_EQ(vb.m_background[4U * kCols + 0U], rogue::BACKGROUND);
-        EXPECT_FALSE(isBoldAt(vb, kCols, 4U, 2U));
-
-        // Row 4 (cursor + selected + Anchor B): inverted green bg, bold
-        EXPECT_NE(vis2.find("> * rev4 [*][B] cursor_row"), std::string::npos);
-        EXPECT_EQ(vb.m_foreground[5U * kCols + 0U], rogue::BACKGROUND);
-        EXPECT_EQ(vb.m_background[5U * kCols + 0U], rogue::ACCENT_GREEN);
-        EXPECT_EQ(vb.m_background[5U * kCols + 49U], rogue::ACCENT_GREEN);
-        EXPECT_TRUE(isBoldAt(vb, kCols, 5U, 0U));
-
-        // State Preview header includes cursor revision ID
-        const std::string previewHdr{ extractAsciiRow(vb, kCols, 0U, 51U, 49U) };
-        EXPECT_NE(previewHdr.find("[State Preview: rev4]"), std::string::npos);
-    }
-}
-
-// -----------------------------------------------------------------------------
-// 5. Right Pane: Preview Buffer Rendering (Empty, CRLF, Tabs, UTF-8 Wide, Clip)
-// -----------------------------------------------------------------------------
-
-TEST(GraphMenuViewTest, RightPaneRendersEmptyBufferCrlfTabsWideUtf8AndLineTruncation)
-{
-    constexpr uint32_t kCols{ 80U };
-    constexpr uint32_t kRows{ 9U }; // maxVisible = 4, leftWidth = 40, sepCol = 40, previewX = 41, previewWidth = 39
-
-    rogue::GraphMenuModel model{};
-    model.m_title = "Preview";
-    model.m_rows.push_back(makeRow(1ULL, "deadbeef", "@ ", "node"));
-
-    // Empty preview buffer (non-null, logicalSize == 0) shows "(no preview)"
-    {
-        rogue::ViewBuffer vb{ makeFilledView(kCols, kRows) };
-        rogue::Buffer emptyBuf{};
-        model.m_previewBuffer = &emptyBuf;
-
-        rogue::renderGraphMenu(model, vb, kCols, kRows, 0U, 0U, kCols, kRows);
-        EXPECT_NE(extractAsciiRow(vb, kCols, 3U, 41U, 39U).find("(no preview)"), std::string::npos);
+        // Malformed UTF-8 sequence must not hang or crash
+        const uint32_t badEnd{
+            blitGraphUtf8Span(vb, kCols, kRows, 3U, 0U, "\xFF\xFE\xC3", FOREGROUND, BACKGROUND, false, kCols)
+        };
+        EXPECT_LE(badEnd, kCols);
     }
 
-    // Populated buffer exercising: CRLF, tab->4 spaces, wide CJK (width 2), narrow UTF-8 (é),
-    // horizontal clipping (> 39 cols), and vertical truncation (> 4 lines)
+    TEST(GraphMenuViewHelpersTest, ClassifyGraphPreviewLineAndBackgrounds)
     {
-        rogue::ViewBuffer vb{ makeFilledView(kCols, kRows) };
-        rogue::Buffer previewBuf{};
-        // "中" = U+4E2D (display width 2), "é" = U+00E9 (display width 1)
-        previewBuf.m_data.insert(
-            "line1\r\n"
-            "\tindented\n"
-            "\xE4\xB8\xAD\xC3\xA9" "X\n"
-            "0123456789012345678901234567890123456789_OVERFLOW\n"
-            "line5_should_not_render\n");
+        constexpr std::string_view kDiffText{
+            "  context\n"
+            "+ added line\n"
+            "- removed line\n" };
+
+        const Buffer diffBuf{ makeBuffer(kDiffText) };
+        const size_t addOffset{ kDiffText.find("+ ") };
+        const size_t delOffset{ kDiffText.find("- ") };
+        ASSERT_NE(addOffset, std::string_view::npos);
+
+        ASSERT_NE(delOffset, std::string_view::npos);
+
+        // Diff mode classifications
+        EXPECT_EQ(classifyGraphPreviewLine(diffBuf, 0ULL, 1ULL, 0ULL, true), GraphPreviewLineKind::Normal);
+        EXPECT_EQ(classifyGraphPreviewLine(diffBuf, addOffset, 2ULL, 0ULL, true), GraphPreviewLineKind::DiffAdd);
+        EXPECT_EQ(classifyGraphPreviewLine(diffBuf, delOffset, 3ULL, 0ULL, true), GraphPreviewLineKind::DiffDel);
+
+        // Out-of-bounds lineStart returns Normal
+        EXPECT_EQ(classifyGraphPreviewLine(diffBuf, 999ULL, 10ULL, 10ULL, true), GraphPreviewLineKind::Normal);
+
+        // Snapshot mode (showDiffPreview == false): FocusLine when lineNum == focusLine
+        EXPECT_EQ(classifyGraphPreviewLine(diffBuf, addOffset, 2ULL, 2ULL, false), GraphPreviewLineKind::FocusLine);
+        EXPECT_EQ(classifyGraphPreviewLine(diffBuf, addOffset, 2ULL, 3ULL, false), GraphPreviewLineKind::Normal);
+        EXPECT_EQ(classifyGraphPreviewLine(diffBuf, addOffset, 2ULL, 0ULL, false), GraphPreviewLineKind::Normal);
+
+        // Background colors for all enum kinds
+        const uint32_t bgNormal{ graphPreviewLineBackground(GraphPreviewLineKind::Normal) };
+        const uint32_t bgAdd{ graphPreviewLineBackground(GraphPreviewLineKind::DiffAdd) };
+        const uint32_t bgDel{ graphPreviewLineBackground(GraphPreviewLineKind::DiffDel) };
+        const uint32_t bgFocus{ graphPreviewLineBackground(GraphPreviewLineKind::FocusLine) };
+
+        EXPECT_NE(bgAdd, bgNormal);
+        EXPECT_NE(bgDel, bgNormal);
+        EXPECT_NE(bgFocus, bgNormal);
+    }
+
+    // =========================================================================
+    // 2. Disjoint Section Painters
+    // =========================================================================
+
+    TEST(GraphMenuViewTest, SectionPaintersValidAndEdgeBounds)
+    {
+        constexpr uint32_t kCols{ 80U };
+        constexpr uint32_t kRows{ 24U };
+        ViewBuffer vb{ makeViewBuffer(kCols, kRows) };
+
+        const Buffer previewBuf{ makeBuffer(" line 1\n" "+ added line 2\n" "- deleted line 3\n" " line 4\n") };
+
+        GraphMenuModel model{};
+        model.m_visible = true;
+        model.m_title = "History Graph";
+        model.m_fileKey = "src/main.cpp";
+
+        model.m_fileFilterQuery = "main";
+        model.m_showFilterCaret = true;
+        model.m_statusMessage = "Ready";
+        model.m_showDiffPreview = true;
+
         model.m_previewBuffer = &previewBuf;
+        model.m_focusLine = 2ULL;
+        model.m_hasAnchorA = true;
+        model.m_anchorA = 1ULL;
 
-        rogue::renderGraphMenu(model, vb, kCols, kRows, 0U, 0U, kCols, kRows);
+        model.m_hasAnchorB = true;
+        model.m_anchorB = 2ULL;
 
-        // Line 0 (row 3): "line1" with '\r' stripped
-        EXPECT_EQ(extractAsciiRow(vb, kCols, 3U, 41U, 6U), "line1 ");
+        model.m_rows.push_back(makeGraphRow(2ULL, "Latest edit", true, false, true, "\xE2\x97\x8F ", "\xE2\x94\x82"));
+        model.m_rows.push_back(makeGraphRow(1ULL, "Initial root", false, true, false, "\xE2\x97\x8B ", ""));
+        model.m_cursor = 0ULL;
 
-        // Line 1 (row 4): '\t' expanded to 4 spaces followed by "indented"
-        EXPECT_EQ(extractAsciiRow(vb, kCols, 4U, 41U, 12U), "    indented");
+        const MenuRect rect{ 2U, 2U, 76U, 20U };
+        const uint32_t sepCol{ 38U };
 
-        // Line 2 (row 5): '中' at col 41, trailing pad ' ' at col 42, 'é' at col 43, 'X' at col 44
-        EXPECT_EQ(vb.m_codepoints[5U * kCols + 41U], U'中');
-        EXPECT_EQ(vb.m_codepoints[5U * kCols + 42U], U' ');
-        EXPECT_EQ(vb.m_codepoints[5U * kCols + 43U], U'é');
-        EXPECT_EQ(vb.m_codepoints[5U * kCols + 44U], U'X');
-        EXPECT_EQ(vb.m_foreground[5U * kCols + 41U], rogue::FOREGROUND);
+        // Backdrop & dividers (valid + zero-sized rect)
+        paintGraphBackdropAndDividers(model, vb, kCols, kRows, rect, sepCol);
+        paintGraphBackdropAndDividers(model, vb, kCols, kRows, MenuRect{ 0U, 0U, 0U, 0U }, 0U);
 
-        // Line 3 (row 6): clipped cleanly at previewWidth == 39 (last cell is '8', no overflow into row 7)
-        EXPECT_EQ(vb.m_codepoints[6U * kCols + 79U], U'8');
+        // Header & legend (with filter caret, anchors, and narrow limits)
+        paintGraphHeaderAndLegend(model, vb, kCols, kRows, rect, sepCol, rect.m_x + rect.m_width);
+        paintGraphHeaderAndLegend(model, vb, kCols, kRows, rect, rect.m_x, rect.m_x);
 
-        // Row 7 is bottomSepY ('-'), confirming line 5 was truncated and did not overwrite dividers
-        EXPECT_EQ(vb.m_codepoints[7U * kCols + 41U], U'-');
+        // DAG pane (populated, maxVisible == 0, and empty rows)
+        paintGraphDagPane(model, vb, kCols, kRows, rect.m_x + 1U, rect.m_y + 3U, 34U, sepCol, 12ULL);
+        paintGraphDagPane(model, vb, kCols, kRows, rect.m_x + 1U, rect.m_y + 3U, 34U, sepCol, 0ULL);
+
+        GraphMenuModel emptyModel{};
+        paintGraphDagPane(emptyModel, vb, kCols, kRows, rect.m_x + 1U, rect.m_y + 3U, 34U, sepCol, 12ULL);
+
+        // Preview pane: diff mode, snapshot mode, scrolled, focused, null buffer, maxVisible == 0
+        paintGraphPreviewPane(
+            model,
+            vb,
+            kCols,
+            kRows,
+            sepCol + 1U,
+            rect.m_y + 1U,
+            rect.m_y + 3U,
+            36U,
+            rect.m_x + rect.m_width - 1U,
+            12ULL);
+
+        model.m_showDiffPreview = false;
+        model.m_focusInPreview = true;
+        model.m_previewScrollOffset = 1U;
+        model.m_previewHorizontalOffset = 2U;
+
+        paintGraphPreviewPane(
+            model,
+            vb,
+            kCols,
+            kRows,
+            sepCol + 1U,
+            rect.m_y + 1U,
+            rect.m_y + 3U,
+            36U,
+            rect.m_x + rect.m_width - 1U,
+            12ULL);
+        paintGraphPreviewPane(
+            model,
+            vb,
+            kCols,
+            kRows,
+            sepCol + 1U,
+            rect.m_y + 1U,
+            rect.m_y + 3U,
+            36U,
+            rect.m_x + rect.m_width - 1U,
+            0ULL);
+
+        model.m_previewBuffer = nullptr;
+        paintGraphPreviewPane(
+            model,
+            vb,
+            kCols,
+            kRows,
+            sepCol + 1U,
+            rect.m_y + 1U,
+            rect.m_y + 3U,
+            36U,
+            rect.m_x + rect.m_width - 1U,
+            12ULL);
+
+        // Status bar (populated + empty message)
+        paintGraphStatusBar(model, vb, kCols, kRows, rect, rect.m_x + rect.m_width - 1U);
+        model.m_statusMessage.clear();
+        paintGraphStatusBar(model, vb, kCols, kRows, rect, rect.m_x + rect.m_width - 1U);
+    }
+
+    // =========================================================================
+    // 3. Top-Level Entry Point: renderGraphMenuSurface
+    // =========================================================================
+
+    TEST(GraphMenuViewTest, RenderGraphMenuSurfaceAllBranches)
+    {
+        GraphMenuModel model{};
+        ViewBuffer vb{ makeViewBuffer(80U, 24U) };
+
+        // Invisible model is a no-op
+        model.m_visible = false;
+        renderGraphMenuSurface(model, vb, 80U, 24U);
+
+        // Visible model on 0x0 and tiny screens must not crash
+        model.m_visible = true;
+        model.m_title = "History";
+        model.m_rows.push_back(makeGraphRow(1ULL, "Root", true, true, false));
+
+        ViewBuffer zeroVb{};
+        renderGraphMenuSurface(model, zeroVb, 0U, 0U);
+
+        ViewBuffer tinyVb{ makeViewBuffer(8U, 4U) };
+        renderGraphMenuSurface(model, tinyVb, 8U, 4U);
+
+        // Full render on 80x24 with diff preview
+        const Buffer diffBuf{ makeBuffer(" ctx\n+ new line\n- old line\n") };
+        model.m_previewBuffer = &diffBuf;
+        model.m_showDiffPreview = true;
+        renderGraphMenuSurface(model, vb, 80U, 24U);
+
+        // Verify surface actually painted non-default content into the ViewBuffer
+        bool anyNonSpace{ false };
+        for(const char32_t cp : vb.m_codepoints)
+        {
+            if(cp != U' ' && cp != U'\0')
+            {
+                anyNonSpace = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(anyNonSpace);
     }
 }

@@ -1,37 +1,34 @@
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 
-package(default_visibility = ["//visibility:public"])
-
 cc_library(
     name = "workspace",
     srcs = [
-        "jj_client.cpp",
+        "session.cpp",
         "workspace.cpp",
     ],
     hdrs = [
-        "control_lease.h",
-        "jj_client.h",
+        "session.h",
         "workspace.h",
     ],
     deps = [
-        "//actor",
-        "//algorithms",
+    	"//config",
         "//document",
-        "//intelligence",
-        "//platform",
+        "//protocol",
         "//view",
     ],
+    visibility = ["//visibility:public"],
 )
 
 cc_test(
     name = "test_workspace",
     srcs = [
-        "tests/test_jj_client.cpp",
         "tests/test_workspace.cpp",
+        "tests/test_session.cpp",
     ],
     deps = [
         ":workspace",
+        "//document",
+        "//protocol",
         "@googletest//:gtest_main",
-    ]
+    ],
 )
-

@@ -1,5 +1,5 @@
-#ifndef BUFFER_H
-#define BUFFER_H
+#ifndef DOCUMENT_BUFFER_H
+#define DOCUMENT_BUFFER_H
 
 #include <cstddef>
 #include <cstdint>
@@ -8,49 +8,34 @@
 #include <vector>
 
 #include "document/gap_buffer.h"
+#include "protocol/types.h"
 
 namespace rogue
 {
-    enum class Language : uint8_t
-    {
-        None = 0,
-        C,
-        Cpp,
-        Go,
-        JavaScript,
-        Rust,
-        Java,
-        CSharp,
-        Python,
-        Proto,
-        TypeScript,
-        Markdown
-    };
-    
-    struct BufferEditDelta
-    {
-        size_t m_begin{ 0ULL };
-        size_t m_oldLen{ 0ULL };
-        size_t m_newLen{ 0ULL };
-    };
+    [[nodiscard]] Language detectLanguageFromPath(std::string_view path) noexcept;
+    [[nodiscard]] std::string computeBufferDisplayName(std::string_view rawPath);
+    [[nodiscard]] uint32_t countNewlinesInSpan(std::string_view text) noexcept;
+    void toggleStyleBitRange(std::vector<uint64_t>& words, uint32_t startByte, uint32_t endByte);
 
     class Buffer
     {
     public:
+        BufferId m_id{ kInvalidId };
         GapBuffer m_data{};
 
         Language m_language{ Language::None };
-        bool m_isDirty{ true };     // AST/syntax dirty flag
-        bool m_modified{ false };   // Unsaved file edits flag
-        bool m_isTerminal{ false }; // Live terminal buffer flag
-        uint64_t m_version{ 0ULL }; // Monotonic revision counter for User/Agent sync & render caching
+        bool m_modified{ false };
+        bool m_isTerminal{ false };
+        bool m_isColdEvicted{ false };
 
-        // Persisted viewport & cursor state (byte offset)
+        uint64_t m_revision{ 1ULL };
+
+        // Persisted viewport state when no Window currently focuses this buffer
         size_t m_savedCursorOffset{ 0ULL };
         uint32_t m_savedScrollOffset{ 0U };
         uint32_t m_savedPreferredColumn{ 0U };
 
-        // Style layers (RLE indexed by UTF-8 byte offset)
+        // RLE color & bitmask style layers (indexed by UTF-8 byte offset)
         std::vector<uint32_t> m_foregroundOffset{};
         std::vector<uint32_t> m_foreground{};
         std::vector<uint32_t> m_backgroundOffset{};
@@ -61,37 +46,50 @@ namespace rogue
         std::vector<uint64_t> m_underline{};
 
         std::vector<uint32_t> m_taggedLines{};
-        std::string m_snapshotText{};
+        std::vector<BufferEditDelta> m_pendingDeltas{};
 
         std::string m_filePath{};
+        std::string m_displayName{ "[No Name]" };
         std::string m_terminalName{};
-        std::vector<BufferEditDelta> m_pendingSiblingDeltas{};
 
-        void recordEditDelta(const size_t begin, const size_t oldLen, const size_t newLen);
- 
         void clear() noexcept;
         void clearStyles() noexcept;
-        void markModified() noexcept;
-        void replaceText(std::string_view newText);
+        void bumpRevision(bool setModified = true) noexcept;
+        void replaceText(std::string_view newText, bool setModified = true);
+
+        // Cold-buffer RAM eviction & hydration hooks for the async Storage worker
+        void evictColdPayload() noexcept;
+        void hydrateColdPayload(std::string_view diskOrJournalText);
 
         void setFilePath(std::string_view path);
         void setTerminalName(std::string_view name);
-        [[nodiscard]] bool isTerminalBuffer() const noexcept { return m_isTerminal; }
-        [[nodiscard]] const std::string& terminalName() const noexcept { return m_terminalName; }
-        [[nodiscard]] static Language detectLanguage(std::string_view path) noexcept;
 
-        // Color lookups & bitmask toggles (indexed by UTF-8 byte offset)
-        [[nodiscard]] uint32_t getForeground(uint32_t byteOffset) const;
-        [[nodiscard]] uint32_t getBackground(uint32_t byteOffset) const;
+        void recordEdit(
+            size_t beginByte,
+            size_t oldByteLen,
+            size_t newByteLen,
+            uint32_t editLineOneBased,
+            bool editAtLineStart,
+            uint32_t deletedNewlines,
+            uint32_t insertedNewlines);
 
-        [[nodiscard]] bool isBold(uint32_t byteOffset) const;
-        [[nodiscard]] bool isItalic(uint32_t byteOffset) const;
-        [[nodiscard]] bool isUnderline(uint32_t byteOffset) const;
+        void shiftTaggedLines(
+            uint32_t editLineOneBased,
+            bool editAtLineStart,
+            uint32_t deletedNewlines,
+            uint32_t insertedNewlines);
 
+        [[nodiscard]] uint32_t lineNumberAtOffset(size_t byteOffset) const noexcept;
         [[nodiscard]] bool isLineTagged(uint32_t lineNumber) const noexcept;
         void setLineTagged(uint32_t lineNumber, bool tagged);
-        void syncTaggedLinesWithText();
         void applyTagBackgrounds();
+
+        [[nodiscard]] uint32_t getForeground(uint32_t byteOffset) const noexcept;
+        [[nodiscard]] uint32_t getBackground(uint32_t byteOffset) const noexcept;
+        [[nodiscard]] bool isBold(uint32_t byteOffset) const noexcept;
+        [[nodiscard]] bool isItalic(uint32_t byteOffset) const noexcept;
+
+        [[nodiscard]] bool isUnderline(uint32_t byteOffset) const noexcept;
 
         void toggleBoldSpan(uint32_t startByte, uint32_t endByte);
         void toggleItalicSpan(uint32_t startByte, uint32_t endByte);
@@ -99,4 +97,4 @@ namespace rogue
     };
 }
 
-#endif // BUFFER_H
+#endif // DOCUMENT_BUFFER_H

@@ -1,1315 +1,135 @@
 #include "workspace/workspace.h"
 
 #include <algorithm>
-#include <chrono>
-#include <cstdint>
+#include <array>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
-#include <type_traits>
+#include <system_error>
 #include <utility>
 
-#include "document/appearance.h"
+#include "config/external_deps.h"
 
 namespace rogue
 {
-    namespace
+    static bool isVirtualBufferPath(const std::string_view path) noexcept
     {
-        constexpr std::chrono::seconds kCompactionIdleInterval{ 5 };
-
-        struct AdapterSpec
-        {
-            Language m_lang;
-            const TSLanguage* (*m_langFn)();
-            std::decay_t<decltype(kCHighlightQuery)> m_query;
-        };
-
-        const std::array<AdapterSpec, 11> kAdapterSpecs{{
-            { Language::C,          tree_sitter_c,          kCHighlightQuery        },
-            { Language::Cpp,        tree_sitter_cpp,        kCppHighlightQuery      },
-            { Language::Go,         tree_sitter_go,         kGoHighlightQuery       },
-            { Language::JavaScript, tree_sitter_javascript, kJsHighlightQuery       },
-            { Language::Rust,       tree_sitter_rust,       kRustHighlightQuery     },
-            { Language::Java,       tree_sitter_java,       kJavaHighlightQuery     },
-            { Language::CSharp,     tree_sitter_c_sharp,    kCSharpHighlightQuery   },
-            { Language::Python,     tree_sitter_python,     kPythonHighlightQuery   },
-            { Language::Proto,      tree_sitter_proto,      kProtoHighlightQuery    },
-            { Language::TypeScript, tree_sitter_typescript, kTsHighlightQuery       },
-            { Language::Markdown,   tree_sitter_markdown,   kMarkdownHighlightQuery },
-        }};
-
-        struct SplitSizes
-        {
-            uint32_t m_first{ 0U };
-            uint32_t m_second{ 0U };
-        };
-
-        struct TextDiff
-        {
-            size_t m_prefix{ 0ULL };
-            size_t m_erasedCount{ 0ULL };
-            std::string_view m_replacement{};
-        };
-
-        [[nodiscard]] TextDiff computeTextDiff(const std::string_view before, const std::string_view after) noexcept
-        {
-            const size_t minLen{ std::min(before.size(), after.size()) };
-            size_t prefix{ 0ULL };
-            while (prefix < minLen && before[prefix] == after[prefix]) ++prefix;
-
-            size_t suffix{ 0ULL };
-            const size_t maxSuffix{ minLen - prefix };
-            while (suffix < maxSuffix &&
-                   before[before.size() - 1ULL - suffix] == after[after.size() - 1ULL - suffix])
-            {
-                ++suffix;
-            }
-
-            return TextDiff{ prefix, before.size() - prefix - suffix, after.substr(prefix, after.size() - prefix - suffix) };
-        }
-
-        [[nodiscard]] constexpr SplitSizes computeSplitSizes(const uint32_t extent, const float ratio) noexcept
-        {
-            const uint32_t usable{ (extent > 1U) ? (extent - 1U) : 0U };
-            const uint32_t first{ static_cast<uint32_t>(static_cast<float>(usable) * ratio) };
-            return SplitSizes{ first, usable - first };
-        }
-
-        void drawSeparatorLine(
-            ViewBuffer& buffer,
-            const uint32_t startIdx,
-            const uint32_t stride,
-            const uint32_t count,
-            const char32_t glyph,
-            const char32_t crossGlyph,
-            const bool joinStart,
-            const bool joinEnd) noexcept
-        {
-            const size_t cap{ buffer.m_codepoints.size() };
-            for (uint32_t i{ 0U }; i < count; ++i)
-            {
-                const uint32_t idx{ startIdx + (i * stride) };
-                if (idx >= cap) break;
-                const char32_t existing{ buffer.m_codepoints[idx] };
-                buffer.m_codepoints[idx] = (existing == crossGlyph || existing == U'+') ? U'+' : glyph;
-                buffer.m_foreground[idx] = GUTTER_FOREGROUND;
-                buffer.m_background[idx] = BACKGROUND;
-                const size_t word{ static_cast<size_t>(idx) >> 6ULL };
-                const uint64_t mask{ ~(1ULL << (idx & 63U)) };
-                if (word < buffer.m_bold.size()) buffer.m_bold[word] &= mask;
-                if (word < buffer.m_italic.size()) buffer.m_italic[word] &= mask;
-                if (word < buffer.m_underline.size()) buffer.m_underline[word] &= mask;
-            }
-            auto join = [&](const uint32_t idx) noexcept {
-                if (idx < cap && (buffer.m_codepoints[idx] == crossGlyph || buffer.m_codepoints[idx] == U'+'))
-                {
-                    buffer.m_codepoints[idx] = U'+';
-                }
-            };
-            if (joinStart) join(startIdx - stride);
-            if (joinEnd) join(startIdx + (count * stride));
-        }
-
-        [[nodiscard]] constexpr uint32_t rangeDistance(const uint32_t pos, const uint32_t start, const uint32_t end) noexcept
-        {
-            return (pos < start) ? (start - pos) : ((pos >= end) ? (pos - (end - 1U)) : 0U);
-        }
-
-        [[nodiscard]] constexpr size_t saturatingSub(const size_t value, const size_t amount) noexcept
-        {
-            return (value > amount) ? (value - amount) : 0ULL;
-        }
-
-        void shiftTrailingSpansAfterErase(std::vector<CursorEditSpan>& spans, const size_t startIndex, const size_t eraseLength) noexcept
-        {
-            for (size_t j{ startIndex }; j < spans.size(); ++j)
-            {
-                spans[j].m_curBegin = saturatingSub(spans[j].m_curBegin, eraseLength);
-                spans[j].m_curEnd = saturatingSub(spans[j].m_curEnd, eraseLength);
-            }
-        }
-
-        [[nodiscard]] bool isVirtualBufferPath(const std::string_view path) noexcept
-        {
-            return path.empty() || path == "[Help - Keybindings]" || path == "[No Name]" || path.starts_with("[Buffer@");
-        }
-
-        [[nodiscard]] bool shouldSkipDirectoryName(const std::string_view name) noexcept
-        {
-            return name == ".git" || name == ".jj" || name == ".svn" || name == ".spectre" ||
-                   name == "node_modules" || name == "target" || name == "build" || name.starts_with("bazel-");
-        }
-
-        [[nodiscard]] std::vector<std::string> defaultEnumerateWorkspaceFiles(const std::filesystem::path& root)
-        {
-            std::vector<std::string> files;
-            std::error_code ec;
-            if (root.empty() || !std::filesystem::exists(root, ec) || ec) return files;
-
-            files.reserve(256ULL);
-            std::filesystem::recursive_directory_iterator it{ root, std::filesystem::directory_options::skip_permission_denied, ec };
-            for (const std::filesystem::recursive_directory_iterator endIt{}; !ec && it != endIt; it.increment(ec))
-            {
-                std::error_code entryEc;
-                const std::filesystem::path entryPath{ it->path() };
-                if (it->is_directory(entryEc) && !entryEc)
-                {
-                    if (shouldSkipDirectoryName(entryPath.filename().generic_string())) it.disable_recursion_pending();
-                }
-                else if (it->is_regular_file(entryEc) && !entryEc)
-                {
-                    std::string s{ entryPath.lexically_normal().generic_string() };
-                    while (s.starts_with("./")) s.erase(0ULL, 2ULL);
-                    files.push_back(std::move(s));
-                }
-            }
-            return files;
-        }
-
-        [[nodiscard]] constexpr size_t shiftOffsetForDelta(
-            const size_t offset, const size_t begin, const size_t oldLen, const size_t newLen, const size_t maxBytes) noexcept
-        {
-            if (offset <= begin) return std::min(offset, maxBytes);
-            if (offset >= begin + oldLen) return std::min((offset - oldLen) + newLen, maxBytes);
-            return std::min(begin + newLen, maxBytes);
-        }
-
-        void coalesceCursorEditSpans(std::vector<CursorEditSpan>& spans)
-        {
-            if (spans.size() < 2ULL) return;
-            std::sort(spans.begin(), spans.end(), [](const CursorEditSpan& a, const CursorEditSpan& b) noexcept {
-                return (a.m_origBegin != b.m_origBegin) ? (a.m_origBegin < b.m_origBegin) : (a.m_curBegin < b.m_curBegin);
-            });
-
-            size_t outIdx{ 0ULL };
-            for (size_t i{ 1ULL }; i < spans.size(); ++i)
-            {
-                if (spans[i].m_origBegin < spans[outIdx].m_origEnd || spans[i].m_curBegin < spans[outIdx].m_curEnd)
-                {
-                    spans[outIdx].m_origEnd = std::max(spans[outIdx].m_origEnd, spans[i].m_origEnd);
-                    spans[outIdx].m_curEnd = std::max(spans[outIdx].m_curEnd, spans[i].m_curEnd);
-                }
-                else if (++outIdx != i)
-                {
-                    spans[outIdx] = spans[i];
-                }
-            }
-            spans.resize(outIdx + 1ULL);
-        }
-
-        [[nodiscard]] std::string normalizeBufferFilePath(const std::string_view rawPath)
-        {
-            if (isVirtualBufferPath(rawPath)) return std::string{ rawPath };
-
-            namespace fs = std::filesystem;
-            const fs::path p{ rawPath };
-
-            if (p.is_absolute())
-            {
-                std::string absStr{ p.lexically_normal().generic_string() };
-#ifdef _WIN32
-                if (absStr.size() >= 2ULL && absStr[1] == ':' && absStr[0] >= 'a' && absStr[0] <= 'z')
-                {
-                    absStr[0] = static_cast<char>(absStr[0] - 'a' + 'A');
-                }
-#endif
-                return absStr;
-            }
-
-            std::string normStr{ p.lexically_normal().generic_string() };
-            while (normStr.starts_with("./"))
-            {
-                normStr.erase(0ULL, 2ULL);
-            }
-            return normStr.empty() ? std::string{ rawPath } : normStr;
-        }
-
-        [[nodiscard]] bool pathsReferToSameFile(
-            const std::string_view a,
-            const std::string_view b,
-            const std::string_view activeDir) noexcept
-        {
-            if (a == b) return true;
-            if (isVirtualBufferPath(a) || isVirtualBufferPath(b)) return false;
-
-            const std::string normA{ normalizeBufferFilePath(a) };
-            const std::string normB{ normalizeBufferFilePath(b) };
-            if (normA == normB) return true;
-
-#ifdef _WIN32
-            if (normA.size() == normB.size() &&
-                std::equal(normA.begin(), normA.end(), normB.begin(), [](const unsigned char ca, const unsigned char cb) noexcept {
-                    return std::tolower(ca) == std::tolower(cb);
-                }))
-            {
-                return true;
-            }
-#endif
-            namespace fs = std::filesystem;
-            std::error_code ec1{}, ec2{};
-            const fs::path base{ activeDir.empty() ? "." : activeDir };
-            const fs::path absA{ fs::weakly_canonical(fs::path{ normA }.is_relative() ? (base / fs::path{ normA }) : fs::path{ normA }, ec1) };
-            const fs::path absB{ fs::weakly_canonical(fs::path{ normB }.is_relative() ? (base / fs::path{ normB }) : fs::path{ normB }, ec2) };
-            if (!ec1 && !ec2 && !absA.empty() && absA == absB) return true;
-
-            return false;
-        }
-        
-        [[nodiscard]] uint32_t countAxisWeight(const LayoutNode* node, const SplitDirection axis) noexcept
-        {
-            if (!node || node->isLeaf() || node->m_split != axis) return 1U;
-            return countAxisWeight(node->m_first.get(), axis) +
-                   countAxisWeight(node->m_second.get(), axis);
-        }
-
-        void rebalanceLayoutRatios(LayoutNode* node) noexcept
-        {
-            if (!node || node->isLeaf()) return;
-
-            rebalanceLayoutRatios(node->m_first.get());
-            rebalanceLayoutRatios(node->m_second.get());
-
-            const uint32_t firstWeight{ countAxisWeight(node->m_first.get(), node->m_split) };
-            const uint32_t secondWeight{ countAxisWeight(node->m_second.get(), node->m_split) };
-            const uint32_t totalWeight{ firstWeight + secondWeight };
-            if (totalWeight > 0U)
-            {
-                node->m_ratio = static_cast<float>(firstWeight) / static_cast<float>(totalWeight);
-            }
-        }
-    } // namespace
-
-    const TSLanguage* Workspace::resolveTreeSitterLanguage(const Language lang) noexcept
-    {
-        if (lang == Language::None || lang == Language::Markdown) return nullptr;
-        for (const AdapterSpec& spec : kAdapterSpecs)
-        {
-            if (spec.m_lang == lang) return spec.m_langFn();
-        }
-        return nullptr;
+        return path.size() >= 2ULL && path.front() == '[' && path.back() == ']';
     }
 
-    const TSLanguage* Workspace::resolveTreeSitterLanguageForPath(const std::string_view filePath) noexcept
+    std::string resolveCanonicalDirectory(const std::string_view rawDir)
     {
-        const std::string ext{ std::filesystem::path{ filePath }.extension().string() };
-        if (ext == ".c") return resolveTreeSitterLanguage(Language::C);
-        if (ext == ".h" || ext == ".hpp" || ext == ".hh" || ext == ".cpp" || ext == ".cc" || ext == ".cxx")
-        {
-            return resolveTreeSitterLanguage(Language::Cpp);
-        }
-        if (ext == ".go") return resolveTreeSitterLanguage(Language::Go);
-        if (ext == ".js" || ext == ".jsx" || ext == ".mjs") return resolveTreeSitterLanguage(Language::JavaScript);
-        if (ext == ".rs") return resolveTreeSitterLanguage(Language::Rust);
-        if (ext == ".java") return resolveTreeSitterLanguage(Language::Java);
-        if (ext == ".cs") return resolveTreeSitterLanguage(Language::CSharp);
-        if (ext == ".py") return resolveTreeSitterLanguage(Language::Python);
-        if (ext == ".proto") return resolveTreeSitterLanguage(Language::Proto);
-        if (ext == ".ts" || ext == ".tsx") return resolveTreeSitterLanguage(Language::TypeScript);
-        return nullptr;
-    }
-
-    void Workspace::syncWindowMetrics(Window& window)
-    {
-        const Buffer& doc{ window.getDocument() };
-
-        if (!m_repoAnalysis || !m_repoAnalysis->m_valid || isVirtualBufferPath(doc.m_filePath))
-        {
-            window.m_duplicatePercent = 0.0f;
-            window.m_cyclomaticComplexity = 0U;
-            window.m_inFunction = false;
-            window.m_currentFunctionName.clear();
-            window.m_functionComplexity = 0U;
-            window.m_functionCallDepth = 0U;
-            window.m_functionCallDepthInfinite = false;
-            window.m_metricsBuffer = &doc;
-            window.m_metricsCursorOffset = window.m_cursorIndex;
-            window.m_metricsGeneration = m_repoAnalysis ? m_repoAnalysis->m_generation : 0ULL;
-            return;
-        }
-
-        if (window.m_metricsGeneration == m_repoAnalysis->m_generation &&
-            window.m_metricsBuffer == &doc &&
-            window.m_metricsCursorOffset == window.m_cursorIndex)
-        {
-            return;
-        }
-
-        window.m_metricsGeneration = m_repoAnalysis->m_generation;
-        window.m_metricsBuffer = &doc;
-        window.m_metricsCursorOffset = window.m_cursorIndex;
-
-        const FileAnalysisResult* fileMetrics{ m_repoAnalysis->findFile(doc.m_filePath) };
-        if (!fileMetrics)
-        {
-            window.m_duplicatePercent = 0.0f;
-            window.m_cyclomaticComplexity = 0U;
-            window.m_inFunction = false;
-            window.m_currentFunctionName.clear();
-            window.m_functionComplexity = 0U;
-            window.m_functionCallDepth = 0U;
-            window.m_functionCallDepthInfinite = false;
-            return;
-        }
-
-        window.m_duplicatePercent = static_cast<float>(fileMetrics->duplicationRatio() * 100.0);
-        window.m_cyclomaticComplexity = fileMetrics->m_totalComplexity;
-
-        const uint32_t cursorLine{ window.getCursorLineNumber() };
-        if (const FunctionMetrics* fn{ m_repoAnalysis->findEnclosingFunction(doc.m_filePath, cursorLine) })
-        {
-            window.m_inFunction = true;
-            window.m_currentFunctionName = fn->m_name;
-            window.m_functionComplexity = fn->m_cyclomaticComplexity;
-            window.m_functionCallDepth = fn->m_maxCallDepth;
-            window.m_functionCallDepthInfinite = fn->hasInfiniteCallDepth();
-        }
-        else
-        {
-            window.m_inFunction = false;
-            window.m_currentFunctionName.clear();
-            window.m_functionComplexity = 0U;
-            window.m_functionCallDepth = 0U;
-            window.m_functionCallDepthInfinite = false;
-        }
-    }
-
-    LayoutNode* Workspace::getFirstLeaf(LayoutNode* node) noexcept
-    {
-        while (node && !node->isLeaf())
-        {
-            node = node->m_first ? node->m_first.get() : node->m_second.get();
-        }
-        return node;
-    }
-
-    LayoutNode* Workspace::getNextLeaf(LayoutNode* curr) noexcept
-    {
-        while (curr && curr->m_parent)
-        {
-            LayoutNode* parent{ curr->m_parent };
-            if (parent->m_first.get() == curr && parent->m_second) return getFirstLeaf(parent->m_second.get());
-            curr = parent;
-        }
-        return nullptr;
-    }
-
-    template <bool IsConst>
-    Workspace::IteratorImpl<IsConst>::IteratorImpl(WorkspacePtr ws, NodePtr node, const size_t overlayIdx) noexcept
-        : m_workspace(ws), m_node(node), m_overlayIndex(overlayIdx)
-    {}
-
-    template <bool IsConst>
-    void Workspace::IteratorImpl<IsConst>::advanceToValidOverlay() noexcept
-    {
-        if (m_workspace && m_overlayIndex > m_workspace->m_overlays.size())
-        {
-            m_overlayIndex = m_workspace->m_overlays.size();
-        }
-    }
-
-    template <bool IsConst>
-    typename Workspace::IteratorImpl<IsConst>::reference Workspace::IteratorImpl<IsConst>::operator*() const noexcept
-    {
-        if (m_node && m_node->m_window) return m_node->m_window;
-        if (m_workspace && m_overlayIndex < m_workspace->m_overlays.size())
-        {
-            return const_cast<Window*>(&m_workspace->m_overlays[m_overlayIndex]);
-        }
-        return nullptr;
-    }
-
-    template <bool IsConst>
-    Workspace::IteratorImpl<IsConst>& Workspace::IteratorImpl<IsConst>::operator++() noexcept
-    {
-        if (m_node)
-        {
-            m_node = getNextLeaf(const_cast<LayoutNode*>(m_node));
-            if (!m_node) m_overlayIndex = 0ULL;
-        }
-        else if (m_workspace && m_overlayIndex < m_workspace->m_overlays.size())
-        {
-            ++m_overlayIndex;
-        }
-        return *this;
-    }
-
-    template <bool IsConst>
-    Workspace::IteratorImpl<IsConst> Workspace::IteratorImpl<IsConst>::operator++(int) noexcept
-    {
-        IteratorImpl tmp{ *this };
-        ++(*this);
-        return tmp;
-    }
-
-    template class Workspace::IteratorImpl<false>;
-    template class Workspace::IteratorImpl<true>;
-
-    Workspace::iterator Workspace::begin() noexcept              { return iterator{ this, getFirstLeaf(m_root), 0ULL }; }
-    Workspace::iterator Workspace::end() noexcept                { return iterator{ this, nullptr, m_overlays.size() }; }
-    Workspace::const_iterator Workspace::begin() const noexcept  { return cbegin(); }
-    Workspace::const_iterator Workspace::end() const noexcept    { return cend(); }
-    Workspace::const_iterator Workspace::cbegin() const noexcept { return const_iterator{ this, getFirstLeaf(m_root), 0ULL }; }
-    Workspace::const_iterator Workspace::cend() const noexcept   { return const_iterator{ this, nullptr, m_overlays.size() }; }
-
-    Workspace::Workspace() : Workspace(".") {}
-
-    Workspace::Workspace(const std::string_view workingDirectory, JjCommandRunner jjRunner)
-        : m_jjClient(workingDirectory.empty() ? "." : workingDirectory, std::move(jjRunner))
-        , m_activeDirectory(workingDirectory.empty() ? "." : workingDirectory)
-        , m_rootWindow(m_defaultBuffer)
-    {
-        m_defaultBuffer.setFilePath("[Help - Keybindings]");
-        m_defaultBuffer.m_isDirty = false;
-        m_openBuffers.push_back(&m_defaultBuffer);
-
-        m_rootWindow.m_gutterWidth = 6U;
-        m_rootWindow.m_depth = 0U;
-        m_rootNode.m_window = &m_rootWindow;
-        m_root = &m_rootNode;
-        m_activeWindow = &m_rootWindow;
-    }
-
-    Workspace::~Workspace()
-    {
-        for (const Buffer* buf : m_openBuffers)
-        {
-            if (buf && !isVirtualBufferPath(buf->m_filePath))
-            {
-                m_history.saveFileHistory(m_activeDirectory, historyKeyFor(*buf));
-            }
-        }
-
-        dismissCompletionPopup();
-        clearParameterHints();
-        m_backgroundIndexer.stop();
-        if (!m_backgroundIndexer.cachePath().empty() &&
-            (m_backgroundIndexer.isCacheDirty() || m_symbolIndex.hasPendingCompaction()))
-        {
-            m_symbolIndex.compact();
-            m_backgroundIndexer.saveCache();
-        }
-    }
-
-    void Workspace::setActiveDirectory(const std::string_view path)
-    {
-        m_activeDirectory = path.empty() ? "." : std::string{ path };
-        m_jjClient.setWorkingDirectory(m_activeDirectory);
-    }
-    
-    void Workspace::setName(const std::string_view name)
-    {
-        size_t start{ 0ULL };
-        while (start < name.size() && std::isspace(static_cast<unsigned char>(name[start]))) ++start;
-        size_t end{ name.size() };
-        while (end > start && std::isspace(static_cast<unsigned char>(name[end - 1ULL]))) --end;
-        m_name = std::string{ name.substr(start, end - start) };
-    }
-
-    std::string Workspace::displayName() const
-    {
-        if (!m_name.empty()) return m_name;
-
         std::error_code ec{};
-        std::filesystem::path p{ m_activeDirectory };
-        if (p.empty() || p == ".")
+        std::filesystem::path p{ rawDir.empty() ? "." : rawDir };
+        if(p.is_relative())
         {
             const std::filesystem::path cwd{ std::filesystem::current_path(ec) };
-            if (!ec && !cwd.empty()) p = cwd;
+            if(!ec && !cwd.empty()) p = cwd / p;
         }
 
-        std::filesystem::path norm{ p.lexically_normal() };
-        std::string leaf{ norm.filename().string() };
-        if (leaf.empty() && norm.has_parent_path())
+        const std::filesystem::path canon{ std::filesystem::weakly_canonical(p, ec) };
+        if(!ec && !canon.empty()) return canon.generic_string();
+
+        const std::filesystem::path abs{ std::filesystem::absolute(p, ec) };
+        if(!ec && !abs.empty()) return abs.lexically_normal().generic_string();
+
+        return p.lexically_normal().generic_string();
+    }
+
+    std::string normalizeWorkspaceFilePath(const std::string_view rawPath, const std::string_view workspaceDir)
+    {
+        if(rawPath.empty() || isVirtualBufferPath(rawPath))
         {
-            leaf = norm.parent_path().filename().string();
+            return std::string{ rawPath };
         }
-        return leaf.empty() ? std::string{ "workspace" } : leaf;
-    }
 
-    bool Workspace::startSymbolIndexing(
-        const std::filesystem::path& workspaceRoot,
-        FileEnumerator enumerator,
-        const std::filesystem::path& cachePathOverride)
-    {
-        const std::filesystem::path resolvedRoot{ workspaceRoot.empty() ? std::filesystem::path(m_activeDirectory) : workspaceRoot };
-        if (resolvedRoot.empty()) return false;
-
-        const std::filesystem::path cachePath{ cachePathOverride.empty() ? resolveIndexCachePath(resolvedRoot) : cachePathOverride };
-        return m_backgroundIndexer.startIndexing(
-            resolvedRoot,
-            enumerator ? std::move(enumerator) : FileEnumerator{ defaultEnumerateWorkspaceFiles },
-            cachePath);
-    }
-
-    void Workspace::refreshBufferSymbols(const Buffer& buffer)
-    {
-        if (isVirtualBufferPath(buffer.m_filePath)) return;
-        int64_t mtimeNs{ 0LL };
-        uint64_t fileSize{ 0ULL };
-        readFileMetadata(std::filesystem::path(buffer.m_filePath), mtimeNs, fileSize);
-        m_backgroundIndexer.refreshBuffer(buffer, "", mtimeNs);
-    }
-
-    TreeSitterAdapter* Workspace::getOrInitializeAdapter(const Language lang)
-    {
-        for (size_t i{ 0ULL }; i < kAdapterSpecs.size(); ++i)
+        std::filesystem::path p{ rawPath };
+        if(p.is_relative() && !workspaceDir.empty() && workspaceDir != ".")
         {
-            if (kAdapterSpecs[i].m_lang != lang) continue;
-            if (!m_adapterInitialized[i])
+            const std::filesystem::path joined{ (std::filesystem::path{ workspaceDir } / p).lexically_normal() };
+            std::error_code ec{};
+            if(std::filesystem::exists(joined, ec) && !ec)
             {
-                m_adapters[i].initializeLanguage(kAdapterSpecs[i].m_langFn(), kAdapterSpecs[i].m_query);
-                m_adapterInitialized[i] = true;
-            }
-            return &m_adapters[i];
-        }
-        return nullptr;
-    }
-
-    void Workspace::syncUserTags()
-    {
-        if (m_user) m_user->syncTagsWithBuffers(m_openBuffers, &m_defaultBuffer);
-    }
-
-    void Workspace::highlightBuffer(Buffer& buffer)
-    {
-        if (buffer.m_language == Language::None)
-        {
-            buffer.m_isDirty = false;
-            return;
-        }
-        if (TreeSitterAdapter* adapter{ getOrInitializeAdapter(buffer.m_language) })
-        {
-            adapter->parse(buffer);
-            adapter->applyHighlighting(buffer);
-            buffer.m_isDirty = false;
-        }
-    }
-
-    void Workspace::updateDirtyBuffers()
-    {
-        if (m_defaultBuffer.m_isDirty) highlightBuffer(m_defaultBuffer);
-        for (Buffer* b : m_openBuffers)
-        {
-            if (b && b->m_isDirty) highlightBuffer(*b);
-        }
-        m_backgroundIndexer.tickCompaction(kCompactionIdleInterval);
-    }
-
-    void Workspace::handOffToAgent() noexcept
-    {
-        if (m_agent)
-        {
-            m_lease.yieldToAgent();
-            m_agent->m_state = AgentState::Running;
-        }
-    }
-
-    void Workspace::requestUserControl() noexcept
-    {
-        m_lease.requestUserControl();
-        if (m_agent && m_lease.canAgentEdit()) m_agent->m_state = AgentState::Yielding;
-    }
-
-    void Workspace::completeAgentHandBack()
-    {
-        m_lease.returnToUser();
-        if (m_agent) m_agent->m_state = AgentState::Idle;
-        reconcileCursors();
-        syncUserTags();
-    }
-
-    Buffer& Workspace::createBuffer(const std::string_view filePath)
-    {
-        if (!filePath.empty() && !isVirtualBufferPath(filePath))
-        {
-            if (Buffer* existing{ findBufferByPath(filePath) })
-            {
-                return *existing;
-            }
-        }
-        Buffer& buf{ m_buffers.emplace_back() };
-        if (!filePath.empty())
-        {
-            buf.setFilePath(normalizeBufferFilePath(filePath));
-        }
-        m_openBuffers.push_back(&buf);
-        return buf;
-    }
-
-    Buffer* Workspace::findBufferByPath(const std::string_view filePath) noexcept
-    {
-        if (filePath.empty()) return nullptr;
-        for (Buffer* b : m_openBuffers)
-        {
-            if (b && pathsReferToSameFile(b->m_filePath, filePath, m_activeDirectory)) return b;
-        }
-        return nullptr;
-    }
-
-    bool Workspace::closeBuffer(Buffer* target)
-    {
-        if (!target || target == &m_defaultBuffer) return false;
-        if (std::find(m_openBuffers.begin(), m_openBuffers.end(), target) == m_openBuffers.end()) return false;
-
-        if (m_pendingEdit.m_active && m_pendingEdit.m_buffer == target) commitEditCapture(*target);
-        autoSaveBuffer(*target);
-        if (!isVirtualBufferPath(target->m_filePath))
-        {
-            m_history.saveFileHistory(m_activeDirectory, historyKeyFor(*target));
-        }
-        std::erase(m_openBuffers, target);
-
-        Buffer& fallback{ m_openBuffers.empty() ? m_defaultBuffer : *m_openBuffers.back() };
-        for (Window* w : *this)
-        {
-            if (w && &w->getDocument() == target)
-            {
-                w->setDocument(fallback);
-                w->m_cursorIndex = std::min(fallback.m_savedCursorOffset, fallback.m_data.logicalSize());
-                w->m_scrollOffset = fallback.m_savedScrollOffset;
-                w->m_preferredColumn = fallback.m_savedPreferredColumn;
+                p = joined;
             }
         }
 
-        if (m_user)
+        std::string clean{ p.lexically_normal().generic_string() };
+        while(clean.starts_with("./"))
         {
-            m_user->clearHistoryFor(target);
-            syncUserTags();
-        }
-        
-        std::erase_if(m_terminals, [target](const TerminalSession& s) { return s.m_buffer == target; });
-        return true;
-    }
-
-    bool Workspace::autoSaveBuffer(Buffer& buffer)
-    {
-        if (!buffer.m_modified || isVirtualBufferPath(buffer.m_filePath)) return false;
-
-        std::ofstream out{ buffer.m_filePath, std::ios::binary | std::ios::trunc };
-        if (!out.is_open()) return false;
-
-        const std::string_view prefix{ buffer.m_data.prefix() };
-        const std::string_view suffix{ buffer.m_data.suffix() };
-        if (!prefix.empty()) out.write(prefix.data(), static_cast<std::streamsize>(prefix.size()));
-        if (!suffix.empty()) out.write(suffix.data(), static_cast<std::streamsize>(suffix.size()));
-        out.flush();
-        if (!out.good()) return false;
-
-        buffer.m_modified = false;
-        if (m_repoAnalysis) m_repoAnalysis->m_dirty = true;
-        return true;
-    }
-
-    void Workspace::autoSaveIfOpen(const Buffer& buffer)
-    {
-        for (Buffer* openBuf : m_openBuffers)
-        {
-            if (openBuf == &buffer) { autoSaveBuffer(*openBuf); return; }
-        }
-    }
-
-    void Workspace::autoSaveAllBuffers()
-    {
-        for (Buffer* buf : m_openBuffers)
-        {
-            if (!buf) continue;
-            autoSaveBuffer(*buf);
-            if (!isVirtualBufferPath(buf->m_filePath))
-            {
-                m_history.saveFileHistory(m_activeDirectory, historyKeyFor(*buf));
-            }
-        }
-    }
-
-    void Workspace::reanchorTrackedBuffers(const bool reloadFromDisk)
-    {
-        for (Buffer* buf : m_openBuffers)
-        {
-            if (!buf || isVirtualBufferPath(buf->m_filePath)) continue;
-            if (reloadFromDisk)
-            {
-                std::ifstream in{ buf->m_filePath, std::ios::binary | std::ios::ate };
-                if (!in.is_open()) continue;
-
-                std::string diskText;
-                if (const std::streampos endPos{ in.tellg() }; endPos > 0)
-                {
-                    diskText.resize(static_cast<size_t>(endPos));
-                    in.seekg(0, std::ios::beg);
-                    in.read(diskText.data(), static_cast<std::streamsize>(diskText.size()));
-                    diskText.resize(static_cast<size_t>(in.gcount()));
-                    std::erase(diskText, '\r');
-                }
-                buf->replaceText(diskText);
-                buf->m_modified = false;
-                refreshBufferSymbols(*buf);
-            }
-            m_history.discardFileHistory(historyKeyFor(*buf), buf->m_data.toString());
-        }
-    }
-
-    bool Workspace::jjNew(const std::string_view message)
-    {
-        autoSaveAllBuffers();
-        if (!m_jjClient.createNewChange(message)) return false;
-        reanchorTrackedBuffers(false);
-        return true;
-    }
-
-    bool Workspace::jjUndo()
-    {
-        autoSaveAllBuffers();
-        if (!m_jjClient.undoOperation()) return false;
-        reanchorTrackedBuffers(true);
-        reconcileCursors();
-        syncUserTags();
-        return true;
-    }
-
-    void Workspace::resetLayoutToSingleWindow(Buffer& buffer)
-    {
-        m_windows.clear();
-        m_rootNode.m_first.reset();
-        m_rootNode.m_second.reset();
-        m_rootNode.m_parent = nullptr;
-        m_rootNode.m_window = &m_rootWindow;
-        m_rootWindow.setDocument(buffer);
-        m_root = &m_rootNode;
-        m_activeWindow = &m_rootWindow;
-    }
-
-    Window& Workspace::emplaceLayoutWindow(Buffer& buffer)
-    {
-        Window& win{ m_windows.emplace_back(buffer) };
-        win.m_gutterWidth = m_rootWindow.m_gutterWidth;
-        win.m_depth = 0U;
-        return win;
-    }
-
-    std::string Workspace::historyKeyFor(const Buffer& buffer) const
-    {
-        if (!buffer.m_filePath.empty() && buffer.m_filePath != "[No Name]") return buffer.m_filePath;
-        return "[Buffer@" + std::to_string(reinterpret_cast<uintptr_t>(&buffer)) + "]";
-    }
-
-    void Workspace::anchorBufferHistory(const Buffer& buffer, const bool captureDiskAnchor)
-    {
-        const std::string fileKey{ historyKeyFor(buffer) };
-        const std::string text{ buffer.m_data.toString() };
-        if (captureDiskAnchor && !isVirtualBufferPath(buffer.m_filePath))
-        {
-            m_history.loadFileHistory(m_activeDirectory, fileKey, text);
-        }
-        else
-        {
-            m_history.discardFileHistory(fileKey, text);
-        }
-    }
-
-    std::string Workspace::prepareEditCapture(const Buffer& buffer, const std::string_view beforeText)
-    {
-        if (m_pendingEdit.m_active && m_pendingEdit.m_buffer) commitEditCapture(*m_pendingEdit.m_buffer);
-        std::string fileKey{ historyKeyFor(buffer) };
-        if (!m_history.subtreeFor(fileKey))
-        {
-            if (!isVirtualBufferPath(buffer.m_filePath))
-            {
-                m_history.loadFileHistory(m_activeDirectory, fileKey, beforeText);
-            }
-            else
-            {
-                m_history.registerFile(fileKey, beforeText);
-            }
-        }
-        return fileKey;
-    }
-
-    void Workspace::beginEditCapture(const Buffer& buffer, const uint32_t beginOffset, std::vector<char> initialCommands)
-    {
-        std::string beforeText{ buffer.m_data.toString() };
-        std::string fileKey{ prepareEditCapture(buffer, beforeText) };
-        m_pendingEdit = PendingEditCapture{ true, &buffer, std::move(fileKey), std::move(beforeText), beginOffset, std::move(initialCommands), {} };
-    }
-
-    void Workspace::beginMultiCursorEditCapture(
-        const Buffer& buffer, std::string beforeText, std::vector<CursorEditSpan> spans, std::vector<char> initialCommands)
-    {
-        std::string fileKey{ prepareEditCapture(buffer, beforeText) };
-        coalesceCursorEditSpans(spans);
-        const uint32_t begin{ spans.empty() ? 0U : static_cast<uint32_t>(spans.front().m_origBegin) };
-        m_pendingEdit = PendingEditCapture{ true, &buffer, std::move(fileKey), std::move(beforeText), begin, std::move(initialCommands), std::move(spans) };
-    }
-
-    void Workspace::notifyMultiCursorInsert(const size_t spanIndex, const size_t insertLength) noexcept
-    {
-        if (!m_pendingEdit.m_active || insertLength == 0ULL || spanIndex >= m_pendingEdit.m_spans.size()) return;
-        m_pendingEdit.m_spans[spanIndex].m_curEnd += insertLength;
-        for (size_t j{ spanIndex + 1ULL }; j < m_pendingEdit.m_spans.size(); ++j)
-        {
-            m_pendingEdit.m_spans[j].m_curBegin += insertLength;
-            m_pendingEdit.m_spans[j].m_curEnd += insertLength;
-        }
-    }
-
-    void Workspace::notifyMultiCursorEraseBehind(const size_t spanIndex, const size_t eraseBegin, const size_t eraseLength) noexcept
-    {
-        if (!m_pendingEdit.m_active || eraseLength == 0ULL || spanIndex >= m_pendingEdit.m_spans.size()) return;
-        CursorEditSpan& sp{ m_pendingEdit.m_spans[spanIndex] };
-        if (eraseBegin < sp.m_curBegin)
-        {
-            sp.m_origBegin = saturatingSub(sp.m_origBegin, sp.m_curBegin - eraseBegin);
-            sp.m_curBegin = eraseBegin;
-        }
-        sp.m_curEnd = (sp.m_curEnd >= sp.m_curBegin + eraseLength) ? (sp.m_curEnd - eraseLength) : sp.m_curBegin;
-        shiftTrailingSpansAfterErase(m_pendingEdit.m_spans, spanIndex + 1ULL, eraseLength);
-    }
-
-    void Workspace::notifyMultiCursorEraseAt(const size_t spanIndex, const size_t eraseBegin, const size_t eraseLength) noexcept
-    {
-        if (!m_pendingEdit.m_active || eraseLength == 0ULL || spanIndex >= m_pendingEdit.m_spans.size()) return;
-        CursorEditSpan& sp{ m_pendingEdit.m_spans[spanIndex] };
-        if (const size_t eraseEnd{ eraseBegin + eraseLength }; eraseEnd > sp.m_curEnd)
-        {
-            sp.m_origEnd = std::min(sp.m_origEnd + (eraseEnd - sp.m_curEnd), m_pendingEdit.m_beforeText.size());
-            sp.m_curEnd = eraseBegin;
-        }
-        else
-        {
-            sp.m_curEnd -= eraseLength;
-        }
-        shiftTrailingSpansAfterErase(m_pendingEdit.m_spans, spanIndex + 1ULL, eraseLength);
-    }
-
-    void Workspace::appendEditCommand(const char cmd)
-    {
-        if (m_pendingEdit.m_active) m_pendingEdit.m_commands.push_back(cmd);
-    }
-
-    uint32_t Workspace::commitMultiCursorEditCapture(const Buffer& buffer, std::optional<uint64_t>* outLastNodeId)
-    {
-        if (outLastNodeId) *outLastNodeId = std::nullopt;
-        if (!m_pendingEdit.m_active || m_pendingEdit.m_buffer != &buffer) return 0U;
-
-        PendingEditCapture captured{ std::move(m_pendingEdit) };
-        m_pendingEdit = PendingEditCapture{};
-
-        const auto nodeId{ commitBufferChange(buffer, captured.m_beforeText, std::move(captured.m_commands)) };
-        if (outLastNodeId) *outLastNodeId = nodeId;
-        return nodeId.has_value() ? 1U : 0U;
-    }
-
-    std::optional<uint64_t> Workspace::commitEditCapture(const Buffer& buffer)
-    {
-        if (!m_pendingEdit.m_active || m_pendingEdit.m_buffer != &buffer) return std::nullopt;
-        std::optional<uint64_t> lastId{ std::nullopt };
-        const uint32_t count{ commitMultiCursorEditCapture(buffer, &lastId) };
-        if (count > 1U && m_activeWindow && &m_activeWindow->getDocument() == &buffer)
-        {
-            m_activeWindow->recordUndoBatch(count);
-        }
-        return lastId;
-    }
-
-    std::optional<uint64_t> Workspace::commitBufferChange(
-        const Buffer& buffer, const std::string_view beforeText, std::vector<char> commands)
-    {
-        const std::string afterText{ buffer.m_data.toString() };
-        if (beforeText == afterText) return std::nullopt;
-
-        const std::string fileKey{ historyKeyFor(buffer) };
-        if (!m_history.subtreeFor(fileKey))
-        {
-            if (!isVirtualBufferPath(buffer.m_filePath))
-            {
-                m_history.loadFileHistory(m_activeDirectory, fileKey, beforeText);
-            }
-            else
-            {
-                m_history.registerFile(fileKey, beforeText);
-            }
+            clean.erase(0ULL, 2ULL);
         }
 
-        const TextDiff diff{ computeTextDiff(beforeText, afterText) };
-        const auto recordedId{ m_history.recordChange(
-            fileKey, beforeText, static_cast<uint32_t>(diff.m_prefix),
-            static_cast<uint32_t>(diff.m_erasedCount), std::string{ diff.m_replacement }, commands) };
-
-        if (recordedId.has_value()) autoSaveIfOpen(buffer);
-        return recordedId;
+#ifdef _WIN32
+        if(clean.size() >= 2ULL && clean[1] == ':' && clean[0] >= 'a' && clean[0] <= 'z')
+        {
+            clean[0] = static_cast<char>(clean[0] - 'a' + 'A');
+        }
+#endif
+        return clean.empty() ? std::string{ rawPath } : clean;
     }
 
-    bool Workspace::applyHistoryStep(const bool isRedo, const std::optional<size_t> childBranchIdx)
+    bool pathsMatchBufferFile(
+        const std::string_view bufPath,
+        const std::string_view queryPath,
+        const std::string_view workspaceDir) noexcept
     {
-        Window& activeWin{ getActiveWindow() };
-        Buffer& buf{ activeWin.getDocument() };
-        if (m_pendingEdit.m_active && m_pendingEdit.m_buffer == &buf) commitEditCapture(buf);
+        if(bufPath == queryPath) return true;
 
-        const std::string fileKey{ historyKeyFor(buf) };
-        const std::string currentText{ buf.m_data.toString() };
-        const auto preHeadId{ m_history.currentNodeOfFile(fileKey) };
-
-        auto restored{ isRedo ? m_history.redo(fileKey, currentText, childBranchIdx)
-                              : m_history.undo(fileKey, currentText) };
-        if (!restored.has_value()) return false;
-
-        buf.replaceText(*restored);
-        autoSaveBuffer(buf);
-
-        const size_t maxBytes{ buf.m_data.logicalSize() };
-        if (activeWin.hasMultipleCursors())
+        if(bufPath.empty() || queryPath.empty() || isVirtualBufferPath(bufPath) || isVirtualBufferPath(queryPath))
         {
-            const auto stepNodeId{ isRedo ? m_history.currentNodeOfFile(fileKey) : preHeadId };
-            if (stepNodeId.has_value() && *stepNodeId < m_history.m_nodes.size())
-            {
-                const Change& ch{ m_history.m_nodes[*stepNodeId] };
-                const size_t oldLen{ isRedo ? static_cast<size_t>(ch.m_erasedCount) : ch.m_replacement.size() };
-                const size_t newLen{ isRedo ? ch.m_replacement.size() : static_cast<size_t>(ch.m_erasedCount) };
-                activeWin.m_cursorIndex = shiftOffsetForDelta(activeWin.m_cursorIndex, ch.m_begin, oldLen, newLen, maxBytes);
-                activeWin.m_visualAnchor = shiftOffsetForDelta(activeWin.m_visualAnchor, ch.m_begin, oldLen, newLen, maxBytes);
-                for (SecondaryCursor& sc : activeWin.m_secondaryCursors)
-                {
-                    sc.m_offset = shiftOffsetForDelta(sc.m_offset, ch.m_begin, oldLen, newLen, maxBytes);
-                    sc.m_visualAnchor = shiftOffsetForDelta(sc.m_visualAnchor, ch.m_begin, oldLen, newLen, maxBytes);
-                }
-            }
-        }
-        else if (const auto headId{ m_history.currentNodeOfFile(fileKey) };
-                 headId.has_value() && *headId < m_history.m_nodes.size())
-        {
-            activeWin.m_cursorIndex = std::min<size_t>(m_history.m_nodes[*preHeadId].m_begin, maxBytes);
+            return false;
         }
 
-        reconcileCursors();
-        buf.m_data.moveCursor(activeWin.m_cursorIndex);
-        syncUserTags();
-        return true;
-    }
+        std::error_code ecA{};
+        std::error_code ecB{};
+        const std::filesystem::path base{ workspaceDir.empty() ? "." : workspaceDir };
+        const std::filesystem::path pathA{ bufPath };
 
-    bool Workspace::undoActiveBuffer() { return applyHistoryStep(false, std::nullopt); }
-    bool Workspace::redoActiveBuffer(const std::optional<size_t> childBranchIdx) { return applyHistoryStep(true, childBranchIdx); }
+        const std::filesystem::path pathB{ queryPath };
 
-    LayoutNode* Workspace::findNodeForWindow(LayoutNode* current, const Window* target)
-    {
-        if (!current) return nullptr;
-        if (current->isLeaf() && current->m_window == target) return current;
-        if (auto* found{ findNodeForWindow(current->m_first.get(), target) }) return found;
-        return findNodeForWindow(current->m_second.get(), target);
-    }
-
-    Window* Workspace::splitActiveWindow(const SplitDirection direction)
-    {
-        return splitActiveWindow(direction, getActiveWindow().getDocument());
-    }
-
-    Window* Workspace::splitActiveWindow(const SplitDirection direction, Buffer& newBuffer)
-    {
-        LayoutNode* targetNode{ findNodeForWindow(m_root, m_activeWindow) };
-        if (!targetNode) return nullptr;
-
-        Window* oldWindow{ targetNode->m_window };
-        Window& newWindow{ emplaceLayoutWindow(newBuffer) };
-        newWindow.m_gutterWidth = oldWindow->m_gutterWidth;
-        newWindow.m_scrollOffset = oldWindow->m_scrollOffset;
-        newWindow.m_cursorIndex = std::min(oldWindow->m_cursorIndex, newBuffer.m_data.logicalSize());
-        newWindow.m_preferredColumn = oldWindow->m_preferredColumn;
-
-        targetNode->m_split = direction;
-        targetNode->m_ratio = 0.5f;
-        targetNode->m_first = std::make_unique<LayoutNode>(LayoutNode{ SplitDirection::Vertical, 0.5f, oldWindow, nullptr, nullptr, targetNode });
-        targetNode->m_second = std::make_unique<LayoutNode>(LayoutNode{ SplitDirection::Vertical, 0.5f, &newWindow, nullptr, nullptr, targetNode });
-        targetNode->m_window = nullptr;
-        m_activeWindow = &newWindow;
-
-		rebalanceLayoutRatios(m_root);
-        if (m_layoutWidth > 0U && m_layoutHeight > 0U) calculateLayout(m_layoutX, m_layoutY, m_layoutWidth, m_layoutHeight);
-        return &newWindow;
-    }
-
-    bool Workspace::closeWindow(Window* target)
-    {
-        if (!m_root || !target) return false;
-        LayoutNode* leafNode{ findNodeForWindow(m_root, target) };
-        if (!leafNode || !leafNode->m_parent) return false;
-
-        const bool closingActive{ m_activeWindow == target };
-        LayoutNode* parent{ leafNode->m_parent };
-        LayoutNode* grandParent{ parent->m_parent };
-
-        std::unique_ptr<LayoutNode>& sibling{ (parent->m_first.get() == leafNode) ? parent->m_second : parent->m_first };
-        sibling->m_parent = grandParent;
-
-        LayoutNode* promotedRoot{ nullptr };
-        if (!grandParent)
-        {
-            auto promoted{ std::move(sibling) };
-            m_rootNode = std::move(*promoted);
-            m_rootNode.m_parent = nullptr;
-            if (m_rootNode.m_first) m_rootNode.m_first->m_parent = &m_rootNode;
-            if (m_rootNode.m_second) m_rootNode.m_second->m_parent = &m_rootNode;
-            m_root = &m_rootNode;
-            promotedRoot = m_root;
-        }
-        else
-        {
-            promotedRoot = sibling.get();
-            ((grandParent->m_first.get() == parent) ? grandParent->m_first : grandParent->m_second) = std::move(sibling);
-        }
-
-        if (closingActive || !m_activeWindow)
-        {
-            LayoutNode* nextLeaf{ getFirstLeaf(promotedRoot) };
-            m_activeWindow = nextLeaf ? nextLeaf->m_window : &m_rootWindow;
-        }
-        if (m_root->isLeaf() && m_root->m_window == &m_rootWindow) m_windows.clear();
-        rebalanceLayoutRatios(m_root);
-        if (m_layoutWidth > 0U && m_layoutHeight > 0U) calculateLayout(m_layoutX, m_layoutY, m_layoutWidth, m_layoutHeight);
-        return true;
-    }
-
-    void Workspace::reconcileCursors()
-    {
-        for (Buffer* buf : m_openBuffers)
-        {
-            if (!buf || buf->m_pendingSiblingDeltas.empty()) continue;
-
-            const size_t maxBytes{ buf->m_data.logicalSize() };
-            for (Window* window : *this)
-            {
-                if (!window || window == m_activeWindow || window->m_depth != 0U || &window->getDocument() != buf)
-                {
-                    continue;
-                }
-
-                for (const BufferEditDelta& d : buf->m_pendingSiblingDeltas)
-                {
-                    window->m_cursorIndex = shiftOffsetForDelta(window->m_cursorIndex, d.m_begin, d.m_oldLen, d.m_newLen, maxBytes);
-                    window->m_visualAnchor = shiftOffsetForDelta(window->m_visualAnchor, d.m_begin, d.m_oldLen, d.m_newLen, maxBytes);
-                    for (SecondaryCursor& sc : window->m_secondaryCursors)
-                    {
-                        sc.m_offset = shiftOffsetForDelta(sc.m_offset, d.m_begin, d.m_oldLen, d.m_newLen, maxBytes);
-                        sc.m_visualAnchor = shiftOffsetForDelta(sc.m_visualAnchor, d.m_begin, d.m_oldLen, d.m_newLen, maxBytes);
-                    }
-                }
-            }
-            buf->m_pendingSiblingDeltas.clear();
-        }
-
-        const bool userInMcMode{ m_user && m_user->m_mode == Mode::MultiCursor };
-        const bool userInVisualMode{ m_user && m_user->m_mode == Mode::Visual };
-        for (Window* window : *this)
-        {
-            if (!window || window->m_depth != 0U) continue;
-            const bool winInMcMode{ (window == m_activeWindow) && userInMcMode };
-            window->m_isMultiCursorMode = winInMcMode;
-            if (m_user)
-            {
-                if (window == m_activeWindow && userInVisualMode) window->m_isVisualMode = true;
-                else window->exitVisualMode();
-            }
-            window->normalizeCursors(!winInMcMode);
-        }
-    }
-
-    void Workspace::renderWindows()
-    {
-        reconcileCursors();
-        updateDirtyBuffers();
-
-        const bool isRec{ m_user && m_user->m_macros.m_isRecording };
-        const uint32_t recSlot{ m_user ? m_user->m_macros.m_activeSlot : 0U };
-
-        for (Window* window : *this)
-        {
-            if (!window || window->m_depth != 0U) continue;
-            window->m_isRecordingMacro = isRec;
-            window->m_recordingSlot = recSlot;
-            syncWindowMetrics(*window);
-            window->snapScrollOffset(window->m_cursorIndex);
-            window->render(window->m_scrollOffset, window->m_cursorIndex, window == m_activeWindow);
-        }
-
-        if (m_activeWindow)
-        {
-            m_completionPopup.m_parameterHints.syncWithBufferAndCursor(
-                m_activeWindow->getDocument(),
-                m_activeWindow->m_cursorIndex);
-        }
-
-        // Precedence: auto-complete popup -> nested function -> root function
-        if (m_completionPopup.m_active)
-        {
-            syncCompletionOverlay();
-        }
-        else
-        {
-            syncParameterHintOverlay();
-        }
-    }
-
-    void Workspace::collectRenderRegions(std::vector<RenderRegion>& outRegions) const
-    {
-        outRegions.reserve(outRegions.size() + 1ULL + m_windows.size() + m_overlays.size());
-        for (const Window* win : *this)
-        {
-            if (!win || win->m_width == 0U || win->m_height == 0U) continue;
-            outRegions.push_back(RenderRegion{
-                &win->getDocument(), win->m_x, win->m_y, win->m_width, win->m_height,
-                win->m_depth, win->m_scrollOffset, win->m_cursorIndex, win->m_gutterWidth, win == m_activeWindow
-            });
-        }
-    }
-
-    void Workspace::layoutNodeRecursive(LayoutNode* node, const uint32_t x, const uint32_t y, const uint32_t width, const uint32_t height)
-    {
-        if (!node) return;
-        if (node->isLeaf())
-        {
-            if (node->m_window) node->m_window->setBounds(x, y, width, height, node->m_window->m_depth);
-            return;
-        }
-        if (node->m_split == SplitDirection::Vertical)
-        {
-            const SplitSizes s{ computeSplitSizes(width, node->m_ratio) };
-            layoutNodeRecursive(node->m_first.get(), x, y, s.m_first, height);
-            layoutNodeRecursive(node->m_second.get(), x + s.m_first + 1U, y, s.m_second, height);
-        }
-        else
-        {
-            const SplitSizes s{ computeSplitSizes(height, node->m_ratio) };
-            layoutNodeRecursive(node->m_first.get(), x, y, width, s.m_first);
-            layoutNodeRecursive(node->m_second.get(), x, y + s.m_first + 1U, width, s.m_second);
-        }
-    }
-
-    void Workspace::calculateLayout(const uint32_t x, const uint32_t y, const uint32_t width, const uint32_t height)
-    {
-        m_layoutX = x;
-        m_layoutY = y;
-        m_layoutWidth = width;
-        m_layoutHeight = height;
-        layoutNodeRecursive(m_root, x, y, width, height);
-        renderWindows();
-    }
-
-    void Workspace::renderSeparators(ViewBuffer& physicalBack, const uint32_t screenCols, const uint32_t screenRows) const
-    {
-        if (!m_root || m_root->isLeaf()) return;
-        renderSeparatorsRecursive(m_root, physicalBack, screenCols, screenRows, m_layoutX, m_layoutY, m_layoutWidth, m_layoutHeight);
-    }
-
-    void Workspace::renderSeparatorsRecursive(
-        const LayoutNode* node, ViewBuffer& physicalBack, const uint32_t screenCols, const uint32_t screenRows,
-        const uint32_t x, const uint32_t y, const uint32_t width, const uint32_t height) const
-    {
-        if (!node || node->isLeaf()) return;
-
-        if (node->m_split == SplitDirection::Vertical)
-        {
-            const SplitSizes s{ computeSplitSizes(width, node->m_ratio) };
-            const uint32_t sepCol{ x + s.m_first };
-            if (height > 0U && sepCol < screenCols && y < screenRows)
-            {
-                const uint32_t count{ std::min(height, screenRows - y) };
-                drawSeparatorLine(
-                    physicalBack, (y * screenCols) + sepCol, screenCols, count, U'|', U'-',
-                    y > m_layoutY && (y - 1U) < screenRows,
-                    (y + height) < (m_layoutY + m_layoutHeight) && (y + height) < screenRows);
-            }
-            renderSeparatorsRecursive(node->m_first.get(), physicalBack, screenCols, screenRows, x, y, s.m_first, height);
-            renderSeparatorsRecursive(node->m_second.get(), physicalBack, screenCols, screenRows, sepCol + 1U, y, s.m_second, height);
-        }
-        else
-        {
-            const SplitSizes s{ computeSplitSizes(height, node->m_ratio) };
-            const uint32_t sepRow{ y + s.m_first };
-            if (width > 0U && sepRow < screenRows && x < screenCols)
-            {
-                const uint32_t count{ std::min(width, screenCols - x) };
-                drawSeparatorLine(
-                    physicalBack, (sepRow * screenCols) + x, 1U, count, U'-', U'|',
-                    x > m_layoutX && (x - 1U) < screenCols,
-                    (x + width) < (m_layoutX + m_layoutWidth) && (x + width) < screenCols);
-            }
-            renderSeparatorsRecursive(node->m_first.get(), physicalBack, screenCols, screenRows, x, y, width, s.m_first);
-            renderSeparatorsRecursive(node->m_second.get(), physicalBack, screenCols, screenRows, x, sepRow + 1U, width, s.m_second);
-        }
-    }
-
-    size_t Workspace::countBufferInstances(const Buffer* buf) const
-    {
-        if (!buf) return 0ULL;
-        size_t count{ 0ULL };
-        for (const Window* win : *this)
-        {
-            if (win && &win->getDocument() == buf) ++count;
-        }
-        return count;
-    }
-
-    size_t Workspace::countBufferInstances(const Buffer& buf) const { return countBufferInstances(&buf); }
-
-    void Workspace::getWindowsSortedByZ(std::vector<const Window*>& outList) const
-    {
-        outList.clear();
-        outList.reserve(1ULL + m_windows.size() + m_overlays.size());
-        for (const Window* win : *this)
-        {
-            if (win) outList.push_back(win);
-        }
-        std::stable_sort(outList.begin(), outList.end(), [](const Window* a, const Window* b) { return a->m_depth < b->m_depth; });
-    }
-
-    Window* Workspace::findWindowInDirection(
-        const Window* fromWin, const uint32_t cursorScreenX, const uint32_t cursorScreenY, const Direction direction) const
-    {
-        if (!fromWin) return nullptr;
-
-        const bool horiz{ direction == Direction::Left || direction == Direction::Right };
-        const bool forward{ direction == Direction::Right || direction == Direction::Down };
-        const uint32_t fromStart{ horiz ? fromWin->m_x : fromWin->m_y };
-        const uint32_t fromEnd{ fromStart + (horiz ? fromWin->m_width : fromWin->m_height) };
-        const uint32_t curOff{
-            horiz ? std::clamp(cursorScreenY, fromWin->m_y, fromWin->m_y + (fromWin->m_height > 0U ? fromWin->m_height - 1U : 0U))
-                  : std::clamp(cursorScreenX, fromWin->m_x, fromWin->m_x + (fromWin->m_width > 0U ? fromWin->m_width - 1U : 0U))
+        const std::filesystem::path canonA{
+            std::filesystem::weakly_canonical(pathA.is_relative() ? (base / pathA) : pathA, ecA)
+        };
+        const std::filesystem::path canonB{
+            std::filesystem::weakly_canonical(pathB.is_relative() ? (base / pathB) : pathB, ecB)
         };
 
-        Window* bestCandidate{ nullptr };
-        uint32_t bestOffAxis{ UINT32_MAX };
-        uint32_t bestOnAxis{ UINT32_MAX };
-
-        for (Window* w : *const_cast<Workspace*>(this))
+        if(!ecA && !ecB && !canonA.empty() && canonA == canonB)
         {
-            if (!w || w == fromWin || w->m_depth > 0U || w->m_width == 0U || w->m_height == 0U) continue;
-
-            const uint32_t wOnStart{ horiz ? w->m_x : w->m_y };
-            const uint32_t wOnEnd{ wOnStart + (horiz ? w->m_width : w->m_height) };
-            if (forward ? (wOnStart < fromEnd) : (wOnEnd > fromStart)) continue;
-
-            const uint32_t wOffStart{ horiz ? w->m_y : w->m_x };
-            const uint32_t wOffEnd{ wOffStart + (horiz ? w->m_height : w->m_width) };
-            const uint32_t onAxisDist{ forward ? (wOnStart - fromEnd) : (fromStart - wOnEnd) };
-            const uint32_t offAxisDist{ rangeDistance(curOff, wOffStart, wOffEnd) };
-
-            if (offAxisDist < bestOffAxis || (offAxisDist == bestOffAxis && onAxisDist < bestOnAxis))
-            {
-                bestOffAxis = offAxisDist;
-                bestOnAxis = onAxisDist;
-                bestCandidate = w;
-            }
+            return true;
         }
-        return bestCandidate;
+
+        const std::string normA{ pathA.lexically_normal().generic_string() };
+        const std::string normB{ pathB.lexically_normal().generic_string() };
+#ifdef _WIN32
+        if(normA.size() == normB.size())
+        {
+            bool sameCi{ true };
+            for(size_t i{ 0ULL }; i < normA.size(); ++i)
+            {
+                if(std::tolower(static_cast<unsigned char>(normA[i])) != std::tolower(static_cast<unsigned char>(normB[i])))
+                {
+                    sameCi = false;
+                    break;
+                }
+            }
+            if(sameCi) return true;
+        }
+#endif
+        return normA == normB;
     }
 
-    void Workspace::populateDefaultHelpBuffer()
+    void populateHelpBuffer(Buffer& helpBuf)
     {
-        const auto savedTags{ m_defaultBuffer.m_taggedLines };
-        const auto savedCursor{ m_defaultBuffer.m_savedCursorOffset };
-        const auto savedScroll{ m_defaultBuffer.m_savedScrollOffset };
-        const auto savedPrefCol{ m_defaultBuffer.m_savedPreferredColumn };
+        const std::vector<uint32_t> savedTags{ helpBuf.m_taggedLines };
+        const size_t savedCursor{ helpBuf.m_savedCursorOffset };
+        const uint32_t savedScroll{ helpBuf.m_savedScrollOffset };
+        const uint32_t savedPrefCol{ helpBuf.m_savedPreferredColumn };
 
-        m_defaultBuffer.clear();
-        m_defaultBuffer.setFilePath("[Help - Keybindings]");
-        m_defaultBuffer.m_isDirty = false;
-        m_defaultBuffer.m_modified = false;
+        helpBuf.clear();
+        helpBuf.setFilePath(kHelpBufferPath);
+        helpBuf.m_displayName = std::string{ kHelpBufferPath };
 
         constexpr std::string_view kHelpText{
 R"(================================================================================
@@ -1356,7 +176,7 @@ R"(=============================================================================
     w|W, e|E              Word start|end (next|previous)
     0|$                   Start|end of line
     %                     Matching block boundary
-    g|G           Top|bottom of file
+    g|G                   Top|bottom of file
     f|F + <char>          Find char on line (forward|backward)
     t, T, [#] + t         Toggle tag, untag line, jump to tag slot
 
@@ -1376,544 +196,967 @@ R"(=============================================================================
 ================================================================================
 )" };
 
-        m_defaultBuffer.m_data.insert(kHelpText);
-        m_defaultBuffer.m_data.moveCursor(0ULL);
-        m_defaultBuffer.m_taggedLines = savedTags;
-        m_defaultBuffer.m_snapshotText = m_defaultBuffer.m_data.toString();
-        m_defaultBuffer.m_savedCursorOffset = std::min(savedCursor, m_defaultBuffer.m_data.logicalSize());
-        m_defaultBuffer.m_savedScrollOffset = savedScroll;
-        m_defaultBuffer.m_savedPreferredColumn = savedPrefCol;
-        m_defaultBuffer.applyTagBackgrounds();
-        anchorBufferHistory(m_defaultBuffer, false);
+        helpBuf.m_data.insert(kHelpText);
+        helpBuf.m_data.moveCursor(0ULL);
+        helpBuf.m_modified = false;
+        helpBuf.m_isColdEvicted = false;
+
+        helpBuf.m_taggedLines = savedTags;
+        helpBuf.m_savedCursorOffset = std::min(savedCursor, helpBuf.m_data.logicalSize());
+        helpBuf.m_savedScrollOffset = savedScroll;
+        helpBuf.m_savedPreferredColumn = savedPrefCol;
+
+        helpBuf.applyTagBackgrounds();
     }
 
-    void Workspace::clearParameterHints() noexcept
+    bool hydrateBufferFromDisk(Buffer& buf, const std::string_view workspaceDir)
     {
-        m_completionPopup.m_parameterHints.clear();
-        if (!m_overlays.empty())
-        {
-            std::erase_if(m_overlays, [this](const Window& o) { return &o.getDocument() == &m_parameterHintBuffer; });
-        }
-        m_parameterHintBuffer.clear();
-    }
+        if(!buf.m_isColdEvicted) return true;
 
-    bool Workspace::triggerCompletionPopup(const bool allowEmptyPrefix)
-    {
-        Window& win{ getActiveWindow() };
-        Buffer& buf{ win.getDocument() };
-        if (win.hasMultipleCursors() || isVirtualBufferPath(buf.m_filePath) || !SymbolExtractor::supportsLanguage(buf.m_language))
+        if(buf.m_filePath.empty() || isVirtualBufferPath(buf.m_filePath))
         {
-            dismissCompletionPopup();
-            return false;
+            buf.m_isColdEvicted = false;
+            return true;
         }
 
-        const std::string relPath{ makeWorkspaceRelativePath(std::filesystem::path(m_activeDirectory), std::filesystem::path(buf.m_filePath)) };
-        CompletionResult res{ generateCompletionsForBuffer(buf, win.m_cursorIndex, &m_symbolIndex, relPath) };
-
-        if (res.m_items.empty() || (!allowEmptyPrefix && res.m_trigger == CompletionTrigger::Untyped && res.m_prefix.empty()))
+        std::filesystem::path target{ buf.m_filePath };
+        if(target.is_relative() && !workspaceDir.empty() && workspaceDir != ".")
         {
-            dismissCompletionPopup();
-            return false;
-        }
-
-        openCompletionPopup(m_completionPopup, std::move(res));
-        m_completionOverlayDirty = true;
-        syncCompletionOverlay();
-        return true;
-    }
-
-    void Workspace::dismissCompletionPopup()
-    {
-        const bool wasActive{ m_completionPopup.m_active };
-        rogue::dismissCompletionPopup(m_completionPopup);
-        m_completionOverlayDirty = false;
-        if (wasActive || !m_overlays.empty())
-        {
-            std::erase_if(m_overlays, [this](const Window& o) { return &o.getDocument() == &m_completionOverlayBuffer; });
-            m_completionOverlayBuffer.clear();
-        }
-        syncParameterHintOverlay();
-    }
-
-    bool Workspace::moveCompletionPopupSelection(const int32_t delta)
-    {
-        if (!moveCompletionSelection(m_completionPopup, delta)) return false;
-        m_completionOverlayDirty = true;
-        syncCompletionOverlay();
-        return true;
-    }
-
-    bool Workspace::acceptCompletionPopup()
-    {
-        if (!m_completionPopup.m_active) return false;
-        Window& win{ getActiveWindow() };
-        const bool applied{ applyCompletionToBuffer(win.getDocument(), win.m_cursorIndex, m_completionPopup) };
-        dismissCompletionPopup();
-        if (applied) win.snapScrollOffset(win.m_cursorIndex);
-        syncParameterHintOverlay();
-        return applied;
-    }
-
-    void Workspace::syncCompletionOverlay()
-    {
-        auto removeOverlay = [&]() {
-            if (!m_overlays.empty())
-            {
-                std::erase_if(m_overlays, [this](const Window& o) { return &o.getDocument() == &m_completionOverlayBuffer; });
-            }
-            m_completionOverlayDirty = false;
-        };
-
-        if (!m_completionPopup.m_active || m_completionPopup.m_result.m_items.empty()) { removeOverlay(); return; }
-
-        if (!m_overlays.empty())
-        {
-            std::erase_if(m_overlays, [this](const Window& o) { return &o.getDocument() == &m_parameterHintBuffer; });
-        }
-
-        const Window& win{ getActiveWindow() };
-        uint32_t cursorVisualRow{ 0U };
-        uint32_t cursorVisualCol{ 0U };
-        win.getCursorVisualPosition(win.m_cursorIndex, cursorVisualRow, cursorVisualCol);
-
-        const uint32_t visibleLine{
-            (cursorVisualRow >= win.m_scrollOffset)
-                ? (cursorVisualRow - win.m_scrollOffset)
-                : 0U
-        };
-        const uint32_t headerOffset{ win.m_showHeader ? 1U : 0U };
-
-        size_t maxContentWidth{ 28ULL };
-        for (const CompletionItem& item : m_completionPopup.m_result.m_items)
-        {
-            const size_t badgeLen{ formatCompletionKindBadge(item.m_kind).size() };
-            const size_t detailLen{ item.m_detail.empty() ? 0ULL : (2ULL + item.m_detail.size()) };
-            maxContentWidth = std::max<size_t>(maxContentWidth, 4ULL + badgeLen + item.m_label.size() + detailLen);
-        }
-
-        const uint32_t cursorScreenX{ win.m_x + win.m_gutterWidth + cursorVisualCol };
-        const uint32_t cursorScreenY{ win.m_y + headerOffset + visibleLine };
-
-        const PopupRect rect{ computeCompletionPopupRect(
-            cursorScreenX + 1U,
-            cursorScreenY,
-            m_layoutX, m_layoutY, m_layoutWidth, m_layoutHeight,
-            m_completionPopup.m_result.m_items.size(), maxContentWidth, m_completionPopup.m_maxVisibleRows) };
-        if (rect.m_width == 0U || rect.m_height == 0U) { removeOverlay(); return; }
-
-        const bool directionChanged{ m_completionPopup.m_growUpward != rect.m_growUpward };
-        m_completionPopup.m_growUpward = rect.m_growUpward;
-
-        Window* overlay{ nullptr };
-        for (Window& o : m_overlays)
-        {
-            if (&o.getDocument() == &m_completionOverlayBuffer) { overlay = &o; break; }
-        }
-
-        const bool boundsChanged{
-            !overlay ||
-            overlay->m_x != rect.m_x ||
-            overlay->m_y != rect.m_y ||
-            overlay->m_width != rect.m_width ||
-            overlay->m_height != rect.m_height
-        };
-        if (!m_completionOverlayDirty && !boundsChanged && !directionChanged) return;
-
-        renderCompletionPopupBuffer(m_completionPopup, rect.m_width, rect.m_height, m_completionOverlayBuffer);
-
-        if (!overlay)
-        {
-            overlay = &m_overlays.emplace_back(m_completionOverlayBuffer);
-            overlay->m_gutterWidth = 0U;
-            overlay->m_depth = 1U;
-            overlay->m_showHeader = false;
-        }
-        overlay->m_showHeader = false;
-        overlay->setBounds(rect.m_x, rect.m_y, rect.m_width, rect.m_height, 1U);
-        overlay->render(0U, static_cast<size_t>(-1), false);
-        m_completionOverlayDirty = false;
-    }
-
-    void Workspace::syncParameterHintOverlay()
-    {
-        auto removeHintOverlay = [&]() {
-            if (!m_overlays.empty())
-            {
-                std::erase_if(m_overlays, [this](const Window& o) { return &o.getDocument() == &m_parameterHintBuffer; });
-            }
-            m_parameterHintBuffer.clear();
-        };
-
-        if (m_completionPopup.m_active || !m_activeWindow || m_layoutWidth == 0U || m_layoutHeight == 0U)
-        {
-            removeHintOverlay();
-            return;
-        }
-
-        const Window& win{ getActiveWindow() };
-        m_completionPopup.m_parameterHints.syncWithBufferAndCursor(win.getDocument(), win.m_cursorIndex);
-        const ParameterHintFrame* frame{ m_completionPopup.m_parameterHints.activeFrame() };
-        if (!frame)
-        {
-            removeHintOverlay();
-            return;
-        }
-
-        uint32_t cursorVisualRow{ 0U };
-        uint32_t cursorVisualCol{ 0U };
-        win.getCursorVisualPosition(win.m_cursorIndex, cursorVisualRow, cursorVisualCol);
-
-        const uint32_t visibleLine{
-            (cursorVisualRow >= win.m_scrollOffset)
-                ? (cursorVisualRow - win.m_scrollOffset)
-                : 0U
-        };
-        const uint32_t headerOffset{ win.m_showHeader ? 1U : 0U };
-        const uint32_t cursorScreenX{ win.m_x + win.m_gutterWidth + cursorVisualCol };
-        const uint32_t cursorScreenY{ win.m_y + headerOffset + visibleLine };
-
-        const PopupRect rect{ computeParameterHintPopupRect(
-            *frame,
-            cursorScreenX + 1U,
-            cursorScreenY,
-            m_layoutX, m_layoutY, m_layoutWidth, m_layoutHeight) };
-        if (rect.m_width == 0U || rect.m_height == 0U)
-        {
-            removeHintOverlay();
-            return;
-        }
-
-        renderParameterHintPopupBuffer(*frame, rect.m_width, rect.m_height, m_parameterHintBuffer);
-
-        Window* overlay{ nullptr };
-        for (Window& o : m_overlays)
-        {
-            if (&o.getDocument() == &m_parameterHintBuffer) { overlay = &o; break; }
-        }
-
-        if (!overlay)
-        {
-            overlay = &m_overlays.emplace_back(m_parameterHintBuffer);
-            overlay->m_gutterWidth = 0U;
-            overlay->m_depth = 1U;
-            overlay->m_showHeader = false;
-        }
-        overlay->m_showHeader = false;
-        overlay->setBounds(rect.m_x, rect.m_y, rect.m_width, rect.m_height, 1U);
-        overlay->render(0U, static_cast<size_t>(-1), false);
-    }
-    
-    TerminalSession* Workspace::findTerminalSession(const Buffer* buffer) noexcept
-    {
-        if (!buffer || !buffer->m_isTerminal) return nullptr;
-        for (TerminalSession& session : m_terminals)
-        {
-            if (session.m_buffer == buffer) return &session;
-        }
-        return nullptr;
-    }
-
-    const TerminalSession* Workspace::findTerminalSession(const Buffer* buffer) const noexcept
-    {
-        if (!buffer || !buffer->m_isTerminal) return nullptr;
-        for (const TerminalSession& session : m_terminals)
-        {
-            if (session.m_buffer == buffer) return &session;
-        }
-        return nullptr;
-    }
-
-    void Workspace::syncTerminalBuffer(TerminalSession& session)
-    {
-        if (!session.m_buffer) return;
-        Buffer& buf{ *session.m_buffer };
-
-        size_t cursorOffset{ 0ULL };
-        const std::string rendered{ session.m_screen.renderToText(cursorOffset) };
-        buf.replaceText(rendered);
-        buf.m_modified = false;
-        buf.m_savedCursorOffset = cursorOffset;
-
-        const bool inInsert{ m_user && m_user->m_mode == Mode::Insert };
-        const size_t maxBytes{ buf.m_data.logicalSize() };
-
-        for (Window* w : *this)
-        {
-            if (!w || w->m_depth != 0U || &w->getDocument() != &buf) continue;
-            if (w != m_activeWindow || inInsert)
-            {
-                w->m_cursorIndex = std::min(cursorOffset, maxBytes);
-                w->snapScrollOffset(w->m_cursorIndex);
-            }
-            else
-            {
-                w->m_cursorIndex = std::min(w->m_cursorIndex, maxBytes);
-            }
-        }
-    }
-
-    Buffer& Workspace::createTerminalBuffer(const std::string_view name)
-    {
-        const std::string resolvedName{
-            name.empty() ? std::to_string(m_terminals.size() + 1ULL) : std::string{ name }
-        };
-
-        Buffer& buf{ createBuffer() };
-        buf.setTerminalName(resolvedName);
-
-        uint32_t rows{ 24U };
-        uint32_t cols{ 80U };
-        if (m_activeWindow && m_activeWindow->m_height > 2U && m_activeWindow->m_width > m_activeWindow->m_gutterWidth + 4U)
-        {
-            const uint32_t headerRows{ m_activeWindow->m_showHeader ? 1U : 0U };
-            rows = std::max(4U, m_activeWindow->m_height - headerRows);
-            cols = std::max(20U, m_activeWindow->m_width - m_activeWindow->m_gutterWidth);
-        }
-        else if (m_layoutHeight > 2U && m_layoutWidth > 10U)
-        {
-            rows = std::max(4U, m_layoutHeight - 1U);
-            cols = std::max(20U, m_layoutWidth - 6U);
-        }
-
-        TerminalSession& session{ m_terminals.emplace_back() };
-        session.m_buffer = &buf;
-        session.m_workingDir = m_activeDirectory;
-        session.m_screen = TerminalScreen{ rows, cols, kDefaultMaxTerminalLines };
-        session.m_screen.setPrompt(formatTerminalPrompt(session.m_workingDir));
-        
-        if (!session.m_process.start(m_activeDirectory, rows, cols))
-        {
-            session.m_screen.feed("[Failed to start shell process]\n");
-            session.m_exitedNotified = true;
-        }
-
-        syncTerminalBuffer(session);
-
-        if (m_activeWindow)
-        {
-            m_activeWindow->setDocument(buf);
-            m_activeWindow->m_cursorIndex = buf.m_savedCursorOffset;
-            m_activeWindow->m_scrollOffset = 0U;
-            m_activeWindow->m_preferredColumn = 0U;
-            m_activeWindow->snapScrollOffset(m_activeWindow->m_cursorIndex);
-        }
-
-        return buf;
-    }
-
-    bool Workspace::renameTerminalBuffer(Buffer& buffer, const std::string_view newName)
-    {
-        if (!buffer.m_isTerminal) return false;
-        buffer.setTerminalName(newName);
-        return true;
-    }
-
-    bool Workspace::sendTerminalChar(Buffer& buffer, const char32_t cp)
-    {
-        TerminalSession* session{ findTerminalSession(&buffer) };
-        if (!session) return false;
-        session->m_screen.appendPendingInput(cp);
-        syncTerminalBuffer(*session);
-        return true;
-    }
-
-    bool Workspace::sendTerminalText(Buffer& buffer, const std::string_view text)
-    {
-        TerminalSession* session{ findTerminalSession(&buffer) };
-        if (!session) return false;
-
-        size_t start{ 0ULL };
-        while (start < text.size())
-        {
-            const size_t nl{ text.find_first_of("\r\n", start) };
-            if (nl == std::string_view::npos)
-            {
-                session->m_screen.appendPendingInputText(text.substr(start));
-                break;
-            }
-            session->m_screen.appendPendingInputText(text.substr(start, nl - start));
-            const bool isPosix{
-                session->m_process.shellCommand() != "pwsh.exe" &&
-                session->m_process.shellCommand() != "powershell.exe"
-            };
-            const std::string payload{ session->m_screen.commitPendingInputLine(isPosix) };
-            (void)session->m_process.writeInput(payload);
-
-            start = nl + 1ULL;
-            if (text[nl] == '\r' && start < text.size() && text[start] == '\n')
-            {
-                ++start;
-            }
-        }
-
-        syncTerminalBuffer(*session);
-        return true;
-    }
-
-    bool Workspace::sendTerminalBackspace(Buffer& buffer)
-    {
-        TerminalSession* session{ findTerminalSession(&buffer) };
-        if (!session) return false;
-        session->m_screen.backspacePendingInput();
-        syncTerminalBuffer(*session);
-        return true;
-    }
-
-    bool Workspace::sendTerminalDelete(Buffer& buffer)
-    {
-        TerminalSession* session{ findTerminalSession(&buffer) };
-        if (!session) return false;
-        session->m_screen.deletePendingInput();
-        syncTerminalBuffer(*session);
-        return true;
-    }
-
-    bool Workspace::sendTerminalMoveLeft(Buffer& buffer)
-    {
-        TerminalSession* session{ findTerminalSession(&buffer) };
-        if (!session) return false;
-        session->m_screen.movePendingCursorLeft();
-        syncTerminalBuffer(*session);
-        return true;
-    }
-
-    bool Workspace::sendTerminalMoveRight(Buffer& buffer)
-    {
-        TerminalSession* session{ findTerminalSession(&buffer) };
-        if (!session) return false;
-        session->m_screen.movePendingCursorRight();
-        syncTerminalBuffer(*session);
-        return true;
-    }
-
-    bool Workspace::sendTerminalLineStart(Buffer& buffer)
-    {
-        TerminalSession* session{ findTerminalSession(&buffer) };
-        if (!session) return false;
-        session->m_screen.movePendingCursorHome();
-        syncTerminalBuffer(*session);
-        return true;
-    }
-
-    bool Workspace::sendTerminalLineEnd(Buffer& buffer)
-    {
-        TerminalSession* session{ findTerminalSession(&buffer) };
-        if (!session) return false;
-        session->m_screen.movePendingCursorEnd();
-        syncTerminalBuffer(*session);
-        return true;
-    }
-
-    bool Workspace::sendTerminalNewline(Buffer& buffer)
-    {
-        TerminalSession* session{ findTerminalSession(&buffer) };
-        if (!session) return false;
-
-        const std::string rawCmd{ session->m_screen.pendingInput() };
-        const bool isPosix{
-            session->m_process.shellCommand() != "pwsh.exe" &&
-            session->m_process.shellCommand() != "powershell.exe"
-        };
-        const std::string payload{ session->m_screen.commitPendingInputLine(isPosix) };
-        const bool ok{ session->m_process.writeInput(payload) };
-
-        // Keep prompt working directory in sync for simple `cd <path>` commands
-        std::string_view trimmed{ rawCmd };
-        while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.remove_prefix(1ULL);
-        while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t')) trimmed.remove_suffix(1ULL);
-        if (trimmed == "cd" || trimmed.starts_with("cd "))
-        {
-            std::string_view arg{ (trimmed.size() > 2ULL) ? trimmed.substr(2ULL) : std::string_view{} };
-            while (!arg.empty() && (arg.front() == ' ' || arg.front() == '\t')) arg.remove_prefix(1ULL);
-
+            const std::filesystem::path candidate{ (std::filesystem::path{ workspaceDir } / target).lexically_normal() };
             std::error_code ec{};
-            std::filesystem::path nextDir{};
-            if (arg.empty() || arg == "~")
+            if(std::filesystem::exists(candidate, ec) && !ec)
             {
-#ifdef _WIN32
-                if (const char* home{ std::getenv("USERPROFILE") }) nextDir = home;
-#else
-                if (const char* home{ std::getenv("HOME") }) nextDir = home;
-#endif
-            }
-            else
-            {
-                const std::filesystem::path base{
-                    (session->m_workingDir.empty() || session->m_workingDir == ".")
-                        ? std::filesystem::current_path(ec)
-                        : std::filesystem::path{ session->m_workingDir }
-                };
-                const std::filesystem::path target{ arg };
-                nextDir = target.is_absolute() ? target : (base / target);
-            }
-
-            if (!nextDir.empty())
-            {
-                const std::filesystem::path canon{ std::filesystem::weakly_canonical(nextDir, ec) };
-                if (!ec && std::filesystem::is_directory(canon, ec) && !ec)
-                {
-                    session->m_workingDir = canon.string();
-                    session->m_screen.setPrompt(formatTerminalPrompt(session->m_workingDir));
-                }
+                target = candidate;
             }
         }
 
-        syncTerminalBuffer(*session);
-        return ok;
-    }
+        std::ifstream file{ target, std::ios::binary };
+        if(!file.is_open()) return false;
 
-    bool Workspace::sendTerminalInterrupt(Buffer& buffer)
-    {
-        TerminalSession* session{ findTerminalSession(&buffer) };
-        if (!session) return false;
-        session->m_screen.clearPendingInput();
-        session->m_screen.feed("^C\n");
-        (void)session->m_process.sendInterrupt();
-        syncTerminalBuffer(*session);
+        buf.m_isColdEvicted = false;
+        buf.m_data.clear();
+
+        std::array<char, 65536> chunk{};
+        while(file)
+        {
+            file.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+            const size_t n{ static_cast<size_t>(file.gcount()) };
+            if(n == 0ULL) break;
+
+            size_t spanStart{ 0ULL };
+            for(size_t i{ 0ULL }; i < n; ++i)
+            {
+                if(chunk[i] == '\r')
+                {
+                    if(i > spanStart)
+                    {
+                        buf.m_data.insert(std::string_view{ chunk.data() + spanStart, i - spanStart });
+                    }
+
+                    spanStart = i + 1ULL;
+                }
+            }
+            if(n > spanStart)
+            {
+                buf.m_data.insert(std::string_view{ chunk.data() + spanStart, n - spanStart });
+            }
+        }
+
+        buf.m_savedCursorOffset = std::min(buf.m_savedCursorOffset, buf.m_data.logicalSize());
+        buf.m_data.moveCursor(buf.m_savedCursorOffset);
+        buf.m_modified = false;
+        buf.applyTagBackgrounds();
+
         return true;
     }
 
-    bool Workspace::pollTerminals()
+    Buffer* findWorkspaceBuffer(Workspace& ws, const BufferId id) noexcept
     {
-        bool anyUpdated{ false };
-
-        for (TerminalSession& session : m_terminals)
+        for (Buffer& b : ws.m_buffers)
         {
-            if (!session.m_buffer) continue;
+            if(b.m_id == id) return &b;
+        }
 
-            // Keep virtual screen dimensions aligned with any window displaying this terminal
-            for (const Window* w : *this)
+        return nullptr;
+    }
+
+    const Buffer* findWorkspaceBufferConst(const Workspace& ws, const BufferId id) noexcept
+    {
+        for (const Buffer& b : ws.m_buffers)
+        {
+            if(b.m_id == id) return &b;
+        }
+
+        return nullptr;
+    }
+
+    Buffer* findWorkspaceBufferByPath(Workspace& ws, const std::string_view path) noexcept
+    {
+        if(path.empty()) return nullptr;
+
+        for (Buffer& b : ws.m_buffers)
+        {
+            if(pathsMatchBufferFile(b.m_filePath, path, ws.m_activeDirectory))
             {
-                if (!w || w->m_depth != 0U || &w->getDocument() != session.m_buffer) continue;
-                const uint32_t headerRows{ w->m_showHeader ? 1U : 0U };
-                const uint32_t rows{ (w->m_height > headerRows) ? (w->m_height - headerRows) : 1U };
-                const uint32_t cols{ (w->m_width > w->m_gutterWidth) ? (w->m_width - w->m_gutterWidth) : 1U };
-                if (rows != session.m_screen.rows() || cols != session.m_screen.cols())
-                {
-                    session.m_screen.resize(rows, cols);
-                    anyUpdated = true;
-                }
-                break;
+                return &b;
             }
+        }
+        return nullptr;
+    }
 
-            session.m_rawReadBuffer.clear();
-            const size_t bytesRead{ session.m_process.readOutput(session.m_rawReadBuffer) };
-            if (bytesRead > 0ULL)
-            {
-                session.m_screen.feed(session.m_rawReadBuffer);
-                syncTerminalBuffer(session);
-                anyUpdated = true;
-            }
+    Window* findWorkspaceWindow(Workspace& ws, const WindowId id) noexcept
+    {
+        for (Window& w : ws.m_windows)
+        {
+            if(w.m_id == id) return &w;
+        }
 
-            if (!session.m_exitedNotified && session.m_process.isStarted() && !session.m_process.isAlive())
+        return nullptr;
+    }
+
+    const Window* findWorkspaceWindowConst(const Workspace& ws, const WindowId id) noexcept
+    {
+        for (const Window& w : ws.m_windows)
+        {
+            if(w.m_id == id) return &w;
+        }
+
+        return nullptr;
+    }
+
+    Workspace& activeWorkspace(WorkspaceSet& set) noexcept
+    {
+        const size_t idx{ std::min(set.m_activeIndex, set.m_workspaces.size() - 1UL) };
+        return set.m_workspaces[idx];
+    }
+
+    const Workspace& activeWorkspaceConst(const WorkspaceSet& set) noexcept
+    {
+        const size_t idx{ std::min(set.m_activeIndex, set.m_workspaces.size() - 1UL) };
+        return set.m_workspaces[idx];
+    }
+
+    void setWorkspaceName(Workspace& ws, const std::string_view name)
+    {
+        size_t start{ 0ULL };
+        while(start < name.size() && std::isspace(static_cast<unsigned char>(name[start])) != 0)
+        {
+            ++start;
+        }
+
+        size_t end{ name.size() };
+        while(end > start && std::isspace(static_cast<unsigned char>(name[end - 1ULL])) != 0)
+        {
+            --end;
+        }
+
+        ws.m_name.assign(name.substr(start, end - start));
+    }
+
+    void setWorkspaceDirectory(Workspace& ws, const std::string_view dir)
+    {
+        ws.m_activeDirectory = dir.empty() ? std::string{ "." } : std::string{ dir };
+        ws.m_resolvedDirectory = resolveCanonicalDirectory(ws.m_activeDirectory);
+    }
+
+    void recalculateWorkspaceLayout(
+        Workspace& ws,
+        const uint32_t x,
+        const uint32_t y,
+        const uint32_t width,
+        const uint32_t height)
+    {
+        ws.m_layoutX = x;
+        ws.m_layoutY = y;
+        ws.m_layoutWidth = width;
+        ws.m_layoutHeight = height;
+
+        ws.m_separators.clear();
+
+        if(ws.m_rootNodeIdx < 0 || static_cast<size_t>(ws.m_rootNodeIdx) >= ws.m_layoutNodes.size())
+        {
+            return;
+        }
+
+        // 1. Collect flat preorder sequence so reverse iteration gives exact post-order
+        std::vector<int32_t> order{};
+        order.reserve(ws.m_layoutNodes.size());
+        std::vector<int32_t> visitStack{};
+        visitStack.push_back(ws.m_rootNodeIdx);
+
+        while(!visitStack.empty())
+        {
+            const int32_t idx{ visitStack.back() };
+            visitStack.pop_back();
+            if(idx < 0 || static_cast<size_t>(idx) >= ws.m_layoutNodes.size()) continue;
+
+            const LayoutNode& node{ ws.m_layoutNodes[static_cast<size_t>(idx)] };
+            if(!node.m_alive) continue;
+
+            order.push_back(idx);
+
+            if(!node.isLeaf())
             {
-                session.m_exitedNotified = true;
-                session.m_screen.feed("\n[Process exited]\n");
-                syncTerminalBuffer(session);
-                anyUpdated = true;
+                if(node.m_second >= 0) visitStack.push_back(node.m_second);
+
+                if(node.m_first >= 0) visitStack.push_back(node.m_first);
             }
         }
 
-        return anyUpdated;
+        // 2. Bottom-up even ratio rebalancing across consecutive same-axis splits
+        std::vector<uint32_t> vWeight(ws.m_layoutNodes.size(), 1U);
+        std::vector<uint32_t> hWeight(ws.m_layoutNodes.size(), 1U);
+
+        for(size_t rev{ order.size() }; rev > 0ULL; --rev)
+        {
+            const size_t uIdx{ static_cast<size_t>(order[rev - 1ULL]) };
+            LayoutNode& node{ ws.m_layoutNodes[uIdx] };
+            if(node.isLeaf() || node.m_first < 0 || node.m_second < 0) continue;
+
+            const size_t fIdx{ static_cast<size_t>(node.m_first) };
+            const size_t sIdx{ static_cast<size_t>(node.m_second) };
+
+            if(node.m_split == SplitDirection::Vertical)
+            {
+                const uint32_t fw{ vWeight[fIdx] };
+                const uint32_t sw{ vWeight[sIdx] };
+                vWeight[uIdx] = fw + sw;
+                node.m_ratio = static_cast<float>(fw) / static_cast<float>(fw + sw);
+            }
+            else
+            {
+                const uint32_t fw{ hWeight[fIdx] };
+                const uint32_t sw{ hWeight[sIdx] };
+                hWeight[uIdx] = fw + sw;
+                node.m_ratio = static_cast<float>(fw) / static_cast<float>(fw + sw);
+            }
+        }
+
+        // 3. Top-down iterative rectangle partitioning & separator emission
+        struct RectItem
+        {
+            int32_t m_nodeIdx;
+            uint32_t m_x;
+            uint32_t m_y;
+            uint32_t m_w;
+
+            uint32_t m_h;
+        };
+
+        std::vector<RectItem> rectStack{};
+        rectStack.push_back(RectItem{ ws.m_rootNodeIdx, x, y, width, height });
+
+        while(!rectStack.empty())
+        {
+            const RectItem cur{ rectStack.back() };
+            rectStack.pop_back();
+            if(cur.m_nodeIdx < 0 || static_cast<size_t>(cur.m_nodeIdx) >= ws.m_layoutNodes.size()) continue;
+
+            const LayoutNode& node{ ws.m_layoutNodes[static_cast<size_t>(cur.m_nodeIdx)] };
+            if(!node.m_alive) continue;
+
+            if(node.isLeaf())
+            {
+                for (Window& win : ws.m_windows)
+                {
+                    if(win.m_id == node.m_windowId)
+                    {
+                        win.setBounds(cur.m_x, cur.m_y, cur.m_w, cur.m_h, win.m_depth);
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            if(node.m_split == SplitDirection::Vertical)
+            {
+                const uint32_t usable{ (cur.m_w > 1U) ? (cur.m_w - 1U) : 0U };
+                const uint32_t firstW{ static_cast<uint32_t>(static_cast<float>(usable) * node.m_ratio) };
+                const uint32_t secondW{ usable - firstW };
+                const uint32_t sepX{ cur.m_x + firstW };
+
+                if(cur.m_h > 0U && cur.m_w > 1U)
+                {
+                    ws.m_separators.push_back(SplitSeparator{ sepX, cur.m_y, cur.m_h, true });
+                }
+
+                rectStack.push_back(RectItem{ node.m_second, sepX + 1U, cur.m_y, secondW, cur.m_h });
+                rectStack.push_back(RectItem{ node.m_first, cur.m_x, cur.m_y, firstW, cur.m_h });
+            }
+            else
+            {
+                const uint32_t usable{ (cur.m_h > 1U) ? (cur.m_h - 1U) : 0U };
+                const uint32_t firstH{ static_cast<uint32_t>(static_cast<float>(usable) * node.m_ratio) };
+                const uint32_t secondH{ usable - firstH };
+                const uint32_t sepY{ cur.m_y + firstH };
+
+                if(cur.m_w > 0U && cur.m_h > 1U)
+                {
+                    ws.m_separators.push_back(SplitSeparator{ cur.m_x, sepY, cur.m_w, false });
+                }
+
+                rectStack.push_back(RectItem{ node.m_second, cur.m_x, sepY + 1U, cur.m_w, secondH });
+                rectStack.push_back(RectItem{ node.m_first, cur.m_x, cur.m_y, cur.m_w, firstH });
+            }
+        }
     }
-} 
+
+    void initWorkspace(
+        Workspace& ws,
+        const WorkspaceId id,
+        const std::string_view workingDir,
+        const std::string_view name,
+        const uint32_t x,
+        const uint32_t y,
+        const uint32_t width,
+        const uint32_t height)
+    {
+        ws = Workspace{};
+        ws.m_id = id;
+        setWorkspaceDirectory(ws, workingDir);
+        setWorkspaceName(ws, name);
+
+        Buffer& helpBuf{ ws.m_buffers.emplace_back() };
+        helpBuf.m_id = ws.m_nextBufferId++;
+        populateHelpBuffer(helpBuf);
+        ws.m_helpBufferId = helpBuf.m_id;
+
+        Window& rootWin{ ws.m_windows.emplace_back(ws.m_nextWindowId++, helpBuf.m_id) };
+        ws.m_activeWindowId = rootWin.m_id;
+
+        LayoutNode rootNode{};
+        rootNode.m_windowId = rootWin.m_id;
+        ws.m_layoutNodes.push_back(rootNode);
+        ws.m_rootNodeIdx = 0;
+
+        recalculateWorkspaceLayout(ws, x, y, width, height);
+    }
+
+    void resetWorkspaceToSingleWindow(Workspace& ws, const BufferId bufferId)
+    {
+        const BufferId resolvedBufId{ (bufferId != kInvalidId) ? bufferId : ws.m_helpBufferId };
+        ws.m_windows.clear();
+        ws.m_layoutNodes.clear();
+
+        Window& win{ ws.m_windows.emplace_back(ws.m_nextWindowId++, resolvedBufId) };
+        ws.m_activeWindowId = win.m_id;
+
+        LayoutNode rootNode{};
+        rootNode.m_windowId = win.m_id;
+        ws.m_layoutNodes.push_back(rootNode);
+        ws.m_rootNodeIdx = 0;
+
+        if(ws.m_layoutWidth > 0U && ws.m_layoutHeight > 0U)
+        {
+            recalculateWorkspaceLayout(ws, ws.m_layoutX, ws.m_layoutY, ws.m_layoutWidth, ws.m_layoutHeight);
+        }
+    }
+
+    Buffer& createOrReuseBuffer(Workspace& ws, const std::string_view rawPath, const bool hydrateNow)
+    {
+        if(rawPath == kHelpBufferPath)
+        {
+            for (Buffer& b : ws.m_buffers)
+            {
+                if(b.m_id == ws.m_helpBufferId) return b;
+            }
+        }
+
+        if(!rawPath.empty() && rawPath != "[No Name]" && !rawPath.starts_with("[Term:"))
+        {
+            for (Buffer& existing : ws.m_buffers)
+            {
+                if(pathsMatchBufferFile(existing.m_filePath, rawPath, ws.m_activeDirectory))
+                {
+                    if(hydrateNow && existing.m_isColdEvicted)
+                    {
+                        (void)hydrateBufferFromDisk(existing, ws.m_activeDirectory);
+                    }
+
+                    return existing;
+                }
+            }
+        }
+
+        const std::string cleanPath{ normalizeWorkspaceFilePath(rawPath, ws.m_activeDirectory) };
+        Buffer& created{ ws.m_buffers.emplace_back() };
+        created.m_id = ws.m_nextBufferId++;
+        if(!cleanPath.empty())
+        {
+            created.setFilePath(cleanPath);
+        }
+
+        created.m_isColdEvicted = true;
+
+        if(hydrateNow)
+        {
+            if(!hydrateBufferFromDisk(created, ws.m_activeDirectory))
+            {
+                created.m_isColdEvicted = false;
+            }
+        }
+        else
+        {
+            created.evictColdPayload();
+        }
+
+        return created;
+    }
+
+    bool closeBufferInWorkspace(Workspace& ws, const BufferId targetBufferId)
+    {
+        if(targetBufferId == kInvalidId || targetBufferId == ws.m_helpBufferId)
+        {
+            return false;
+        }
+
+        size_t targetIdx{ ws.m_buffers.size() };
+        BufferId fallbackId{ ws.m_helpBufferId };
+
+        for(size_t i{ 0ULL }; i < ws.m_buffers.size(); ++i)
+        {
+            if(ws.m_buffers[i].m_id == targetBufferId)
+            {
+                targetIdx = i;
+            }
+            else if(ws.m_buffers[i].m_id != ws.m_helpBufferId)
+            {
+                fallbackId = ws.m_buffers[i].m_id;
+            }
+        }
+        if(targetIdx >= ws.m_buffers.size()) return false;
+
+        Buffer* fallbackPtr{ nullptr };
+        for (Buffer& b : ws.m_buffers)
+        {
+            if(b.m_id == fallbackId)
+            {
+                fallbackPtr = &b;
+                break;
+            }
+        }
+        if(!fallbackPtr) return false;
+
+        (void)hydrateBufferFromDisk(*fallbackPtr, ws.m_activeDirectory);
+
+        Buffer& closingBuf{ ws.m_buffers[targetIdx] };
+        for (Window& win : ws.m_windows)
+        {
+            if(win.m_bufferId == targetBufferId)
+            {
+                win.bindBuffer(closingBuf, *fallbackPtr);
+            }
+        }
+
+        ws.m_buffers.erase(ws.m_buffers.begin() + static_cast<std::ptrdiff_t>(targetIdx));
+        return true;
+    }
+
+    Window* splitActiveWindow(Workspace& ws, const SplitDirection direction, const BufferId targetBufferId)
+    {
+        int32_t leafIdx{ -1 };
+        for(size_t i{ 0ULL }; i < ws.m_layoutNodes.size(); ++i)
+        {
+            if(ws.m_layoutNodes[i].m_alive && ws.m_layoutNodes[i].m_windowId == ws.m_activeWindowId)
+            {
+                leafIdx = static_cast<int32_t>(i);
+                break;
+            }
+        }
+        if(leafIdx < 0) return nullptr;
+
+        uint32_t oldGutter{ 6U };
+        uint32_t oldScroll{ 0U };
+        size_t oldCursor{ 0ULL };
+        uint32_t oldPrefCol{ 0U };
+
+        BufferId activeBufId{ ws.m_helpBufferId };
+
+        for (const Window& w : ws.m_windows)
+        {
+            if(w.m_id == ws.m_activeWindowId)
+            {
+                oldGutter = w.m_gutterWidth;
+                oldScroll = w.m_scrollOffset;
+                oldCursor = w.m_cursorIndex;
+                oldPrefCol = w.m_preferredColumn;
+
+                activeBufId = w.m_bufferId;
+                break;
+            }
+        }
+
+        const BufferId nextBufId{ (targetBufferId != kInvalidId) ? targetBufferId : activeBufId };
+        size_t maxBufBytes{ 0ULL };
+        for (Buffer& b : ws.m_buffers)
+        {
+            if(b.m_id == nextBufId)
+            {
+                (void)hydrateBufferFromDisk(b, ws.m_activeDirectory);
+                maxBufBytes = b.m_data.logicalSize();
+                break;
+            }
+        }
+
+        const WindowId oldWinId{ ws.m_activeWindowId };
+        const WindowId newWinId{ ws.m_nextWindowId++ };
+        Window& newWin{ ws.m_windows.emplace_back(newWinId, nextBufId) };
+        newWin.m_gutterWidth = oldGutter;
+
+        newWin.m_scrollOffset = (nextBufId == activeBufId) ? oldScroll : 0U;
+        newWin.m_cursorIndex = (nextBufId == activeBufId) ? std::min(oldCursor, maxBufBytes) : 0ULL;
+        newWin.m_preferredColumn = (nextBufId == activeBufId) ? oldPrefCol : 0U;
+
+        const int32_t firstIdx{ static_cast<int32_t>(ws.m_layoutNodes.size()) };
+        ws.m_layoutNodes.push_back(LayoutNode{ SplitDirection::Vertical, 0.5f, oldWinId, -1, -1, leafIdx, true });
+
+        const int32_t secondIdx{ static_cast<int32_t>(ws.m_layoutNodes.size()) };
+        ws.m_layoutNodes.push_back(LayoutNode{ SplitDirection::Vertical, 0.5f, newWinId, -1, -1, leafIdx, true });
+
+        LayoutNode& splitNode{ ws.m_layoutNodes[static_cast<size_t>(leafIdx)] };
+        splitNode.m_split = direction;
+        splitNode.m_ratio = 0.5f;
+        splitNode.m_windowId = kInvalidId;
+
+        splitNode.m_first = firstIdx;
+        splitNode.m_second = secondIdx;
+
+        ws.m_activeWindowId = newWinId;
+        if(ws.m_layoutWidth > 0U && ws.m_layoutHeight > 0U)
+        {
+            recalculateWorkspaceLayout(ws, ws.m_layoutX, ws.m_layoutY, ws.m_layoutWidth, ws.m_layoutHeight);
+        }
+
+        for (Window& w : ws.m_windows)
+        {
+            if(w.m_id == newWinId) return &w;
+        }
+
+        return nullptr;
+    }
+
+    bool closeWindowInWorkspace(Workspace& ws, const WindowId targetWindowId)
+    {
+        int32_t leafIdx{ -1 };
+        for(size_t i{ 0ULL }; i < ws.m_layoutNodes.size(); ++i)
+        {
+            if(ws.m_layoutNodes[i].m_alive && ws.m_layoutNodes[i].m_windowId == targetWindowId)
+            {
+                leafIdx = static_cast<int32_t>(i);
+                break;
+            }
+        }
+        if(leafIdx < 0) return false;
+
+        const int32_t parentIdx{ ws.m_layoutNodes[static_cast<size_t>(leafIdx)].m_parent };
+        if(parentIdx < 0) return false;
+
+        LayoutNode& parentNode{ ws.m_layoutNodes[static_cast<size_t>(parentIdx)] };
+        const int32_t siblingIdx{ (parentNode.m_first == leafIdx) ? parentNode.m_second : parentNode.m_first };
+        if(siblingIdx < 0) return false;
+
+        const int32_t grandParentIdx{ parentNode.m_parent };
+        LayoutNode promoted{ ws.m_layoutNodes[static_cast<size_t>(siblingIdx)] };
+        promoted.m_parent = grandParentIdx;
+
+        ws.m_layoutNodes[static_cast<size_t>(leafIdx)].m_alive = false;
+        ws.m_layoutNodes[static_cast<size_t>(siblingIdx)].m_alive = false;
+        ws.m_layoutNodes[static_cast<size_t>(parentIdx)] = promoted;
+
+        if(promoted.m_first >= 0)
+        {
+            ws.m_layoutNodes[static_cast<size_t>(promoted.m_first)].m_parent = parentIdx;
+        }
+
+        if(promoted.m_second >= 0)
+        {
+            ws.m_layoutNodes[static_cast<size_t>(promoted.m_second)].m_parent = parentIdx;
+        }
+
+        for(size_t i{ 0ULL }; i < ws.m_windows.size(); ++i)
+        {
+            if(ws.m_windows[i].m_id == targetWindowId)
+            {
+                ws.m_windows.erase(ws.m_windows.begin() + static_cast<std::ptrdiff_t>(i));
+                break;
+            }
+        }
+
+        if(ws.m_activeWindowId == targetWindowId)
+        {
+            int32_t walk{ parentIdx };
+            while(walk >= 0 && !ws.m_layoutNodes[static_cast<size_t>(walk)].isLeaf())
+            {
+                walk = ws.m_layoutNodes[static_cast<size_t>(walk)].m_first;
+            }
+
+            if(walk >= 0)
+            {
+                ws.m_activeWindowId = ws.m_layoutNodes[static_cast<size_t>(walk)].m_windowId;
+            }
+            else if(!ws.m_windows.empty())
+            {
+                ws.m_activeWindowId = ws.m_windows.front().m_id;
+            }
+        }
+
+        if(ws.m_layoutWidth > 0U && ws.m_layoutHeight > 0U)
+        {
+            recalculateWorkspaceLayout(ws, ws.m_layoutX, ws.m_layoutY, ws.m_layoutWidth, ws.m_layoutHeight);
+        }
+
+        return true;
+    }
+
+    bool focusWindowInDirection(Workspace& ws, const FocusDirection direction) noexcept
+    {
+        const Window* fromWin{ nullptr };
+        for (const Window& w : ws.m_windows)
+        {
+            if(w.m_id == ws.m_activeWindowId)
+            {
+                fromWin = &w;
+                break;
+            }
+        }
+        if(!fromWin) return false;
+
+        uint32_t visRow{ 0U };
+        uint32_t visCol{ 0U };
+        for (const Buffer& b : ws.m_buffers)
+        {
+            if(b.m_id == fromWin->m_bufferId)
+            {
+                fromWin->getCursorVisualPosition(b, fromWin->m_cursorIndex, visRow, visCol);
+                break;
+            }
+        }
+
+        const uint32_t headerOff{ fromWin->m_showHeader ? 1U : 0U };
+        const uint32_t dispRow{ (visRow >= fromWin->m_scrollOffset) ? (visRow - fromWin->m_scrollOffset) : 0U };
+        const uint32_t cursorScreenX{ fromWin->m_x + fromWin->m_gutterWidth + visCol };
+        const uint32_t cursorScreenY{ fromWin->m_y + headerOff + dispRow };
+
+        const bool horiz{ direction == FocusDirection::Left || direction == FocusDirection::Right };
+        const bool forward{ direction == FocusDirection::Right || direction == FocusDirection::Down };
+        const uint32_t fromStart{ horiz ? fromWin->m_x : fromWin->m_y };
+        const uint32_t fromEnd{ fromStart + (horiz ? fromWin->m_width : fromWin->m_height) };
+
+        const uint32_t curOff{
+            horiz
+                ? std::clamp(
+                    cursorScreenY,
+                    fromWin->m_y,
+                    fromWin->m_y + (fromWin->m_height > 0U ? fromWin->m_height - 1U : 0U))
+                : std::clamp(
+                    cursorScreenX,
+                    fromWin->m_x,
+                    fromWin->m_x + (fromWin->m_width > 0U ? fromWin->m_width - 1U : 0U))
+        };
+
+        WindowId bestId{ kInvalidId };
+        uint32_t bestOffAxis{ UINT32_MAX };
+        uint32_t bestOnAxis{ UINT32_MAX };
+
+        for (const Window& cand : ws.m_windows)
+        {
+            if(cand.m_id == fromWin->m_id || cand.m_depth > 0U || cand.m_width == 0U || cand.m_height == 0U)
+            {
+                continue;
+            }
+
+            const uint32_t wOnStart{ horiz ? cand.m_x : cand.m_y };
+            const uint32_t wOnEnd{ wOnStart + (horiz ? cand.m_width : cand.m_height) };
+            if(forward ? (wOnStart < fromEnd) : (wOnEnd > fromStart))
+            {
+                continue;
+            }
+
+            const uint32_t wOffStart{ horiz ? cand.m_y : cand.m_x };
+            const uint32_t wOffEnd{ wOffStart + (horiz ? cand.m_height : cand.m_width) };
+            const uint32_t onAxisDist{ forward ? (wOnStart - fromEnd) : (fromStart - wOnEnd) };
+            const uint32_t offAxisDist{
+                (curOff < wOffStart) ? (wOffStart - curOff) : ((curOff >= wOffEnd) ? (curOff - (wOffEnd - 1U)) : 0U)
+            };
+
+            if(offAxisDist < bestOffAxis || (offAxisDist == bestOffAxis && onAxisDist < bestOnAxis))
+            {
+                bestOffAxis = offAxisDist;
+                bestOnAxis = onAxisDist;
+                bestId = cand.m_id;
+            }
+        }
+
+        if(bestId == kInvalidId) return false;
+
+        ws.m_activeWindowId = bestId;
+        return true;
+    }
+
+    void reconcileSiblingCursors(Workspace& ws) noexcept
+    {
+        for (Buffer& buf : ws.m_buffers)
+        {
+            if(buf.m_pendingDeltas.empty()) continue;
+
+            const size_t maxBytes{ buf.m_data.logicalSize() };
+            for (Window& win : ws.m_windows)
+            {
+                if(win.m_id == ws.m_activeWindowId || win.m_depth != 0U || win.m_bufferId != buf.m_id)
+                {
+                    continue;
+                }
+
+                for (const BufferEditDelta& d : buf.m_pendingDeltas)
+                {
+                    win.m_cursorIndex = shiftOffsetForEditDelta(
+                        win.m_cursorIndex,
+                        d.m_begin,
+                        d.m_oldLen,
+                        d.m_newLen,
+                        maxBytes);
+                    win.m_visualAnchor = shiftOffsetForEditDelta(
+                        win.m_visualAnchor,
+                        d.m_begin,
+                        d.m_oldLen,
+                        d.m_newLen,
+                        maxBytes);
+                    for (SecondaryCursor& sc : win.m_secondaryCursors)
+                    {
+                        sc.m_offset = shiftOffsetForEditDelta(
+                            sc.m_offset,
+                            d.m_begin,
+                            d.m_oldLen,
+                            d.m_newLen,
+                            maxBytes);
+                        sc.m_visualAnchor = shiftOffsetForEditDelta(
+                            sc.m_visualAnchor,
+                            d.m_begin,
+                            d.m_oldLen,
+                            d.m_newLen,
+                            maxBytes);
+                    }
+                }
+                win.normalizeCursors(buf, true);
+            }
+            buf.m_pendingDeltas.clear();
+        }
+    }
+
+    void prepareWorkspaceRenderScene(
+        Workspace& ws,
+        std::vector<const Window*>& outWindowsByZ,
+        const uint32_t damageMask)
+    {
+        reconcileSiblingCursors(ws);
+        outWindowsByZ.clear();
+        outWindowsByZ.reserve(ws.m_windows.size());
+
+        const bool redrawSurfaces{
+            (damageMask & (DamageViewport | DamageStatusBar | DamageLayout | DamageCursor)) != 0U
+        };
+
+        for (Window& win : ws.m_windows)
+        {
+            if(win.m_width == 0U || win.m_height == 0U) continue;
+
+            Buffer* docPtr{ nullptr };
+            for (Buffer& b : ws.m_buffers)
+            {
+                if(b.m_id == win.m_bufferId)
+                {
+                    docPtr = &b;
+                    break;
+                }
+            }
+            if(!docPtr) continue;
+
+            if(docPtr->m_isColdEvicted)
+            {
+                (void)hydrateBufferFromDisk(*docPtr, ws.m_activeDirectory);
+            }
+
+            if(redrawSurfaces)
+            {
+                const bool isActive{ win.m_id == ws.m_activeWindowId };
+                win.snapScrollOffset(*docPtr, win.m_cursorIndex);
+                win.render(*docPtr, isActive, win.m_depth == 0U);
+            }
+
+            // Stable insertion by z-depth (avoids comparator lambdas & extra function hops)
+            size_t insertPos{ outWindowsByZ.size() };
+            while(insertPos > 0ULL && outWindowsByZ[insertPos - 1ULL]->m_depth > win.m_depth)
+            {
+                --insertPos;
+            }
+
+            outWindowsByZ.insert(outWindowsByZ.begin() + static_cast<std::ptrdiff_t>(insertPos), &win);
+        }
+    }
+
+    void initDefaultWorkspaceSet(
+        WorkspaceSet& set,
+        const std::string_view initialDir,
+        const uint32_t x,
+        const uint32_t y,
+        const uint32_t width,
+        const uint32_t height)
+    {
+        set = WorkspaceSet{};
+        set.m_viewX = x;
+        set.m_viewY = y;
+        set.m_viewWidth = width;
+
+        set.m_viewHeight = height;
+
+        Workspace& ws{ set.m_workspaces.emplace_back() };
+        initWorkspace(ws, set.m_nextWorkspaceId++, initialDir, {}, x, y, width, height);
+        set.m_activeIndex = 0ULL;
+        set.m_previousIndex = 0ULL;
+    }
+
+    void resizeWorkspaceSetViewport(
+        WorkspaceSet& set,
+        const uint32_t x,
+        const uint32_t y,
+        const uint32_t width,
+        const uint32_t height)
+    {
+        set.m_viewX = x;
+        set.m_viewY = y;
+        set.m_viewWidth = width;
+        set.m_viewHeight = height;
+
+        for (Workspace& ws : set.m_workspaces)
+        {
+            recalculateWorkspaceLayout(ws, x, y, width, height);
+        }
+    }
+
+    Workspace& addWorkspaceToSet(WorkspaceSet& set, const std::string_view workingDir, const std::string_view name)
+    {
+        Workspace& ws{ set.m_workspaces.emplace_back() };
+        initWorkspace(
+            ws,
+            set.m_nextWorkspaceId++,
+            workingDir,
+            name,
+            set.m_viewX,
+            set.m_viewY,
+            set.m_viewWidth,
+            set.m_viewHeight);
+        
+        ws.m_externalDeps = loadExternalDepsToml(ws.m_activeDirectory);
+     	ws.m_externalDepsLoaded = true;
+     	if(!ws.m_externalDeps.empty())
+     	{
+     	    ws.m_externalDeps = loadExternalDepsToml(ws.m_activeDirectory);
+			ws.m_externalDepsLoaded = true;
+     	}
+
+        return ws;
+    }
+
+    bool switchActiveWorkspace(WorkspaceSet& set, const size_t targetIndex)
+    {
+        if(targetIndex >= set.m_workspaces.size()) return false;
+
+        if(targetIndex == set.m_activeIndex) return true;
+
+        Workspace& outgoing{ set.m_workspaces[set.m_activeIndex] };
+        for (Window& w : outgoing.m_windows)
+        {
+            if(w.m_id == outgoing.m_activeWindowId)
+            {
+                w.clearSelection();
+                if(w.m_multiCursorBadge)
+                {
+                    w.m_multiCursorBadge = false;
+                    for (const Buffer& b : outgoing.m_buffers)
+                    {
+                        if(b.m_id == w.m_bufferId)
+                        {
+                            w.snapToFirstCursor(b);
+                            break;
+                        }
+                    }
+                }
+
+                break;
+            }
+        }
+
+        set.m_previousIndex = set.m_activeIndex;
+        set.m_activeIndex = targetIndex;
+
+        Workspace& incoming{ set.m_workspaces[set.m_activeIndex] };
+        if(incoming.m_layoutWidth != set.m_viewWidth || incoming.m_layoutHeight != set.m_viewHeight)
+        {
+            recalculateWorkspaceLayout(incoming, set.m_viewX, set.m_viewY, set.m_viewWidth, set.m_viewHeight);
+        }
+
+        return true;
+    }
+
+    bool togglePreviousWorkspace(WorkspaceSet& set)
+    {
+        if(set.m_workspaces.size() <= 1ULL) return false;
+
+        const size_t next{
+            (set.m_previousIndex < set.m_workspaces.size() && set.m_previousIndex != set.m_activeIndex)
+                ? set.m_previousIndex
+                : ((set.m_activeIndex + 1ULL) % set.m_workspaces.size())
+        };
+        return switchActiveWorkspace(set, next);
+    }
+
+    bool cycleActiveWorkspace(WorkspaceSet& set, const int32_t delta)
+    {
+        if(set.m_workspaces.size() <= 1ULL || delta == 0) return false;
+
+        const int64_t count{ static_cast<int64_t>(set.m_workspaces.size()) };
+        const int64_t raw{ (static_cast<int64_t>(set.m_activeIndex) + static_cast<int64_t>(delta)) % count };
+        const size_t next{ static_cast<size_t>((raw < 0LL) ? (raw + count) : raw) };
+        return switchActiveWorkspace(set, next);
+    }
+
+    bool closeWorkspaceAt(WorkspaceSet& set, const size_t targetIndex)
+    {
+        if(set.m_workspaces.size() <= 1ULL || targetIndex >= set.m_workspaces.size())
+        {
+            return false;
+        }
+
+        set.m_workspaces.erase(set.m_workspaces.begin() + static_cast<std::ptrdiff_t>(targetIndex));
+        if(set.m_activeIndex >= set.m_workspaces.size())
+        {
+            set.m_activeIndex = set.m_workspaces.size() - 1ULL;
+        }
+        else if(targetIndex < set.m_activeIndex)
+        {
+            --set.m_activeIndex;
+        }
+
+        if(targetIndex < set.m_previousIndex)
+        {
+            --set.m_previousIndex;
+        }
+
+        if(set.m_previousIndex >= set.m_workspaces.size())
+        {
+            set.m_previousIndex = set.m_activeIndex;
+        }
+
+        return true;
+    }
+
+    void buildWorkspaceTabViews(const WorkspaceSet& set, std::vector<WorkspaceTabView>& outTabs)
+    {
+        outTabs.clear();
+        outTabs.reserve(set.m_workspaces.size());
+        for (const Workspace& ws : set.m_workspaces)
+        {
+            outTabs.push_back(WorkspaceTabView{ ws.m_name, ws.m_resolvedDirectory });
+        }
+    }
+}

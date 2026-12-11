@@ -1,9 +1,11 @@
 #include "ai/ai_config.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <utility>
 
@@ -38,6 +40,203 @@ namespace rogue
         if(it == m_commands.end() || it->second.empty()) return std::nullopt;
 
         return it->second;
+    }
+
+    std::string_view trimConfigLine(std::string_view sv) noexcept
+    {
+        while(!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+        {
+            sv.remove_prefix(1ULL);
+        }
+
+        while(!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
+        {
+            sv.remove_suffix(1ULL);
+        }
+
+        return sv;
+    }
+
+    bool parseTomlBoolValue(const std::string_view sv, const bool fallback) noexcept
+    {
+        if(sv == "true") return true;
+
+        if(sv == "false") return false;
+
+        return fallback;
+    }
+
+    uint32_t parseTomlU32Value(const std::string_view sv, const uint32_t fallback) noexcept
+    {
+        if(sv.empty()) return fallback;
+
+        uint32_t out{ fallback };
+        const auto res{ std::from_chars(sv.data(), sv.data() + sv.size(), out) };
+        return (res.ec == std::errc{} && res.ptr == (sv.data() + sv.size())) ? out : fallback;
+    }
+
+    int32_t parseTomlI32Value(const std::string_view sv, const int32_t fallback) noexcept
+    {
+        if(sv.empty()) return fallback;
+
+        int32_t out{ fallback };
+        const auto res{ std::from_chars(sv.data(), sv.data() + sv.size(), out) };
+        return (res.ec == std::errc{} && res.ptr == (sv.data() + sv.size())) ? out : fallback;
+    }
+
+    float parseTomlFloatValue(const std::string_view sv, const float fallback) noexcept
+    {
+        if(sv.empty()) return fallback;
+
+        const std::string copy{ sv };
+        char* endPtr{ nullptr };
+        const float val{ std::strtof(copy.c_str(), &endPtr) };
+        return (endPtr && endPtr != copy.c_str()) ? val : fallback;
+    }
+
+    std::string escapeTomlString(const std::string_view raw)
+    {
+        std::string out{};
+        out.reserve(raw.size() + 8ULL);
+        for (const char ch : raw)
+        {
+            switch(ch)
+            {
+            case '\\': out += "\\\\"; break;
+            case '"':  out += "\\\""; break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+
+            case '\t': out += "\\t";  break;
+            default:   out.push_back(ch); break;
+            }
+        }
+        return out;
+    }
+
+    std::string unescapeTomlString(std::string_view trimmedRaw)
+    {
+        if(trimmedRaw.size() >= 2ULL && trimmedRaw.front() == '"' && trimmedRaw.back() == '"')
+        {
+            trimmedRaw.remove_prefix(1ULL);
+            trimmedRaw.remove_suffix(1ULL);
+        }
+
+        std::string out{};
+        out.reserve(trimmedRaw.size());
+        for(size_t i{ 0ULL }; i < trimmedRaw.size(); ++i)
+        {
+            if(trimmedRaw[i] == '\\' && (i + 1ULL) < trimmedRaw.size())
+            {
+                ++i;
+                switch(trimmedRaw[i])
+                {
+                case '\\': out.push_back('\\'); break;
+                case '"':  out.push_back('"');  break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+
+                case 't':  out.push_back('\t'); break;
+                default:   out.push_back(trimmedRaw[i]); break;
+                }
+            }
+            else
+            {
+                out.push_back(trimmedRaw[i]);
+            }
+        }
+        return out;
+    }
+
+    std::vector<std::string> parseTomlStringArray(std::string_view trimmedRaw)
+    {
+        std::vector<std::string> items{};
+        if(trimmedRaw.size() < 2ULL || trimmedRaw.front() != '[' || trimmedRaw.back() != ']')
+        {
+            return items;
+        }
+
+        trimmedRaw.remove_prefix(1ULL);
+        trimmedRaw.remove_suffix(1ULL);
+
+        size_t pos{ 0ULL };
+        while(pos < trimmedRaw.size())
+        {
+            while(pos < trimmedRaw.size() && (trimmedRaw[pos] == ' ' || trimmedRaw[pos] == '\t' || trimmedRaw[pos] == '\r' || trimmedRaw[pos] == '\n' || trimmedRaw[pos] == ','))
+            {
+                ++pos;
+            }
+
+            if(pos >= trimmedRaw.size()) break;
+
+            if(trimmedRaw[pos] == '"')
+            {
+                ++pos;
+                std::string unescaped{};
+                while(pos < trimmedRaw.size())
+                {
+                    if(trimmedRaw[pos] == '\\' && (pos + 1ULL) < trimmedRaw.size())
+                    {
+                        ++pos;
+                        switch(trimmedRaw[pos])
+                        {
+                        case '\\': unescaped.push_back('\\'); break;
+                        case '"':  unescaped.push_back('"');  break;
+                        case 'n':  unescaped.push_back('\n'); break;
+                        case 'r':  unescaped.push_back('\r'); break;
+
+                        case 't':  unescaped.push_back('\t'); break;
+                        default:   unescaped.push_back(trimmedRaw[pos]); break;
+                        }
+
+                        ++pos;
+                        continue;
+                    }
+
+                    if(trimmedRaw[pos] == '"')
+                    {
+                        ++pos;
+                        break;
+                    }
+
+                    unescaped.push_back(trimmedRaw[pos++]);
+                }
+                items.push_back(std::move(unescaped));
+            }
+            else
+            {
+                const size_t comma{ trimmedRaw.find(',', pos) };
+                std::string_view tok{
+                    (comma == std::string_view::npos)
+                        ? trimmedRaw.substr(pos)
+                        : trimmedRaw.substr(pos, comma - pos)
+                };
+                while(!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1ULL);
+
+                if(!tok.empty()) items.emplace_back(tok);
+
+                if(comma == std::string_view::npos) break;
+
+                pos = comma + 1ULL;
+            }
+        }
+        return items;
+    }
+
+    std::string formatTomlStringArray(const std::span<const std::string> items)
+    {
+        std::string out{ "[" };
+        for(size_t i{ 0ULL }; i < items.size(); ++i)
+        {
+            if(i > 0ULL) out += ", ";
+
+            out.push_back('"');
+            out += escapeTomlString(items[i]);
+            out.push_back('"');
+        }
+        out.push_back(']');
+
+        return out;
     }
 
     std::optional<std::string> normalizeWorkspaceRelativePath(const std::string_view rawPath, const std::string_view workspaceRoot)
@@ -80,10 +279,7 @@ namespace rogue
 
     bool pathMatchesRulePrefix(const std::string_view normalizedTarget, const std::string_view normalizedRule) noexcept
     {
-        // Empty normalizedRule represents workspace root "."
-        if(normalizedRule.empty()) return true;
-
-        if(normalizedTarget == normalizedRule) return true;
+        if(normalizedRule.empty() || normalizedTarget == normalizedRule) return true;
 
         return normalizedTarget.size() > normalizedRule.size() &&
                normalizedTarget.starts_with(normalizedRule) &&
@@ -95,54 +291,72 @@ namespace rogue
         const std::string_view targetPath,
         const std::string_view workspaceRoot)
     {
-        const std::optional<std::string> normTarget{ normalizeWorkspaceRelativePath(targetPath, workspaceRoot) };
-        if(!normTarget.has_value()) return PathPermission::Deny;
+        struct RuleGroup
+        {
+            const std::vector<std::string>* m_rules;
+            PathPermission m_perm;
+        };
+
+        const std::array<RuleGroup, 3> groups{{
+            { &role.m_writeDirs, PathPermission::ReadWrite },
+            { &role.m_readDirs,  PathPermission::ReadOnly  },
+            { &role.m_denyDirs,  PathPermission::Deny      },
+        }};
+
+        std::vector<std::string_view> rawInputs{};
+        rawInputs.push_back(targetPath);
+        for (const RuleGroup& g : groups)
+        {
+            for (const std::string& r : *g.m_rules) rawInputs.push_back(r);
+        }
+
+        std::vector<std::optional<std::string>> normalized{};
+        normalized.reserve(rawInputs.size());
+        for (const std::string_view raw : rawInputs)
+        {
+            normalized.push_back(normalizeWorkspaceRelativePath(raw, workspaceRoot));
+        }
+
+        if(!normalized.front().has_value())
+        {
+            return PathPermission::Deny;
+        }
+
+        const std::string_view normTarget{ *normalized.front() };
 
         bool matched{ false };
         size_t bestLen{ 0ULL };
         PathPermission bestPerm{ PathPermission::Deny };
 
-        auto evaluateList = [&](const std::vector<std::string>& rules, const PathPermission perm)
+        size_t cursor{ 1ULL };
+        for (const RuleGroup& g : groups)
         {
-            for (const std::string& rawRule : rules)
+            for(size_t i{ 0ULL }; i < g.m_rules->size(); ++i, ++cursor)
             {
-                const std::optional<std::string> normRule{ normalizeWorkspaceRelativePath(rawRule, workspaceRoot) };
-                if(!normRule.has_value()) continue;
+                if(!normalized[cursor].has_value()) continue;
 
-                if(!pathMatchesRulePrefix(*normTarget, *normRule)) continue;
+                const std::string_view normRule{ *normalized[cursor] };
+                if(!pathMatchesRulePrefix(normTarget, normRule)) continue;
 
-                const size_t ruleLen{ normRule->size() };
+                const size_t ruleLen{ normRule.size() };
                 if(!matched || ruleLen > bestLen)
                 {
                     matched = true;
                     bestLen = ruleLen;
-                    bestPerm = perm;
+                    bestPerm = g.m_perm;
                 }
-                else if(ruleLen == bestLen)
+                else if(ruleLen == bestLen && static_cast<uint8_t>(g.m_perm) < static_cast<uint8_t>(bestPerm))
                 {
-                    // Most restrictive permission wins on equal-length tie
-                    if(static_cast<uint8_t>(perm) < static_cast<uint8_t>(bestPerm))
-                    {
-                        bestPerm = perm;
-                    }
+                    bestPerm = g.m_perm;
                 }
             }
-        };
-
-        // Evaluate all three lists so longest prefix always wins (e.g. foo/tests ReadOnly overrides foo ReadWrite)
-        evaluateList(role.m_writeDirs, PathPermission::ReadWrite);
-        evaluateList(role.m_readDirs, PathPermission::ReadOnly);
-        evaluateList(role.m_denyDirs, PathPermission::Deny);
+        }
 
         if(!matched)
         {
-            // If a role specifies no directory rules at all, default to read-only within workspace
-            if(role.m_readDirs.empty() && role.m_writeDirs.empty() && role.m_denyDirs.empty())
-            {
-                return PathPermission::ReadOnly;
-            }
-
-            return PathPermission::Deny;
+            return (role.m_readDirs.empty() && role.m_writeDirs.empty() && role.m_denyDirs.empty())
+                ? PathPermission::ReadOnly
+                : PathPermission::Deny;
         }
 
         return bestPerm;
@@ -176,144 +390,12 @@ namespace rogue
         return false;
     }
 
-    std::string_view trimConfigLine(std::string_view sv) noexcept
+    bool llmEngineConfigRequiresReload(const LlmEngineConfig& a, const LlmEngineConfig& b) noexcept
     {
-        while(!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
-        {
-            sv.remove_prefix(1ULL);
-        }
-
-        while(!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
-        {
-            sv.remove_suffix(1ULL);
-        }
-
-        return sv;
-    }
-
-    std::string escapeTomlString(const std::string_view raw)
-    {
-        std::string out{};
-        out.reserve(raw.size() + 8ULL);
-        for (const char ch : raw)
-        {
-            switch(ch)
-            {
-            case '\\': out += "\\\\"; break;
-            case '"':  out += "\\\""; break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-
-            case '\t': out += "\\t";  break;
-            default:   out.push_back(ch); break;
-            }
-        }
-        return out;
-    }
-
-    std::string unescapeTomlString(std::string_view raw)
-    {
-        raw = trimConfigLine(raw);
-        if(raw.size() >= 2ULL && raw.front() == '"' && raw.back() == '"')
-        {
-            raw.remove_prefix(1ULL);
-            raw.remove_suffix(1ULL);
-        }
-
-        std::string out{};
-        out.reserve(raw.size());
-        for(size_t i{ 0ULL }; i < raw.size(); ++i)
-        {
-            if(raw[i] == '\\' && (i + 1ULL) < raw.size())
-            {
-                ++i;
-                switch(raw[i])
-                {
-                case '\\': out.push_back('\\'); break;
-                case '"':  out.push_back('"');  break;
-                case 'n':  out.push_back('\n'); break;
-                case 'r':  out.push_back('\r'); break;
-
-                case 't':  out.push_back('\t'); break;
-                default:   out.push_back(raw[i]); break;
-                }
-            }
-            else
-            {
-                out.push_back(raw[i]);
-            }
-        }
-        return out;
-    }
-
-    std::vector<std::string> parseTomlStringArray(std::string_view raw)
-    {
-        std::vector<std::string> items{};
-        raw = trimConfigLine(raw);
-        if(raw.size() < 2ULL || raw.front() != '[' || raw.back() != ']') return items;
-
-        raw.remove_prefix(1ULL);
-        raw.remove_suffix(1ULL);
-
-        size_t pos{ 0ULL };
-        while(pos < raw.size())
-        {
-            while(pos < raw.size() && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == ',')) ++pos;
-            if(pos >= raw.size()) break;
-
-            if(raw[pos] == '"')
-            {
-                const size_t start{ pos };
-                ++pos;
-                while(pos < raw.size())
-                {
-                    if(raw[pos] == '\\' && (pos + 1ULL) < raw.size())
-                    {
-                        pos += 2ULL;
-                        continue;
-                    }
-
-                    if(raw[pos] == '"')
-                    {
-                        ++pos;
-                        break;
-                    }
-
-                    ++pos;
-                }
-                items.push_back(unescapeTomlString(raw.substr(start, pos - start)));
-            }
-            else
-            {
-                const size_t comma{ raw.find(',', pos) };
-                const std::string_view token{
-                    trimConfigLine(comma == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, comma - pos))
-                };
-
-                if(!token.empty()) items.emplace_back(token);
-
-                if(comma == std::string_view::npos) break;
-
-                pos = comma + 1ULL;
-            }
-        }
-        return items;
-    }
-
-    std::string formatTomlStringArray(const std::vector<std::string>& items)
-    {
-        std::string out{ "[" };
-        for(size_t i{ 0ULL }; i < items.size(); ++i)
-        {
-            if(i > 0ULL) out += ", ";
-
-            out.push_back('"');
-            out += escapeTomlString(items[i]);
-            out.push_back('"');
-        }
-        out.push_back(']');
-
-        return out;
+        return a.m_modelPath != b.m_modelPath ||
+               a.m_maxContextTokens != b.m_maxContextTokens ||
+               a.m_threads != b.m_threads ||
+               a.m_gpuLayers != b.m_gpuLayers;
     }
 
     std::filesystem::path resolveAiConfigPath(const std::filesystem::path& workspaceRoot)
@@ -325,7 +407,6 @@ namespace rogue
     AiConfig makeDefaultAiConfig()
     {
         AiConfig cfg{};
-
         cfg.m_commands["build"] = "bazel build //...";
         cfg.m_commands["test"] = "bazel test //...";
         cfg.m_commands["deps"] = "bazel mod tidy";
@@ -352,140 +433,151 @@ namespace rogue
 
     AiConfig parseAiConfig(const std::string_view tomlText)
     {
+        struct RawEntry
+        {
+            std::string m_section{};
+            std::string m_key{};
+            std::string m_val{};
+        };
+
         AiConfig cfg{};
-        std::string section{};
-
-        auto parseBool = [](std::string_view v, const bool fallback) noexcept -> bool
-        {
-            v = trimConfigLine(v);
-            if(v == "true") return true;
-
-            if(v == "false") return false;
-
-            return fallback;
-        };
-
-        auto parseU32 = [](std::string_view v, const uint32_t fallback) noexcept -> uint32_t
-        {
-            v = trimConfigLine(v);
-            uint32_t out{ fallback };
-            const auto res{ std::from_chars(v.data(), v.data() + v.size(), out) };
-            return (res.ec == std::errc{}) ? out : fallback;
-        };
-
-        auto parseI32 = [](std::string_view v, const int32_t fallback) noexcept -> int32_t
-        {
-            v = trimConfigLine(v);
-            int32_t out{ fallback };
-            const auto res{ std::from_chars(v.data(), v.data() + v.size(), out) };
-            return (res.ec == std::errc{}) ? out : fallback;
-        };
-
-        auto parseFloat = [](std::string_view v, const float fallback) noexcept -> float
-        {
-            const std::string s{ trimConfigLine(v) };
-            if(s.empty()) return fallback;
-
-            char* endPtr{ nullptr };
-            const float val{ std::strtof(s.c_str(), &endPtr) };
-            return (endPtr && endPtr != s.c_str()) ? val : fallback;
-        };
+        std::string currentSection{};
+        std::vector<RawEntry> entries{};
 
         size_t pos{ 0ULL };
         while(pos < tomlText.size())
         {
             const size_t nl{ tomlText.find('\n', pos) };
-            std::string_view line{
+            std::string_view rawLine{
                 (nl == std::string_view::npos) ? tomlText.substr(pos) : tomlText.substr(pos, nl - pos)
             };
 
             pos = (nl == std::string_view::npos) ? tomlText.size() : (nl + 1ULL);
 
-            // Strip inline comments outside quotes
             bool inQuotes{ false };
-            for(size_t i{ 0ULL }; i < line.size(); ++i)
+            for(size_t i{ 0ULL }; i < rawLine.size(); ++i)
             {
-                if(line[i] == '\\' && inQuotes && (i + 1ULL) < line.size())
+                if(rawLine[i] == '\\' && inQuotes && (i + 1ULL) < rawLine.size())
                 { ++i; continue; }
 
-                if(line[i] == '"')
+                if(rawLine[i] == '"')
                 { inQuotes = !inQuotes; continue; }
 
-                if(line[i] == '#' && !inQuotes)
-                { line = line.substr(0ULL, i); break; }
+                if(rawLine[i] == '#' && !inQuotes)
+                { rawLine = rawLine.substr(0ULL, i); break; }
             }
 
-            line = trimConfigLine(line);
-            if(line.empty()) continue;
-
-            if(line.front() == '[' && line.back() == ']')
+            const size_t eq{ rawLine.find('=') };
+            std::array<std::string_view, 3> slices{
+                rawLine,
+                (eq != std::string_view::npos) ? rawLine.substr(0ULL, eq) : std::string_view{},
+                (eq != std::string_view::npos) ? rawLine.substr(eq + 1ULL) : std::string_view{}
+            };
+            for (std::string_view& s : slices)
             {
-                section = std::string{ trimConfigLine(line.substr(1ULL, line.size() - 2ULL)) };
-                if(section.starts_with("ai.roles.") && section.size() > 9ULL)
+                s = trimConfigLine(s);
+            }
+
+            if(slices[0].empty()) continue;
+
+            if(slices[0].front() == '[' && slices[0].back() == ']')
+            {
+                std::string_view sec{ slices[0].substr(1ULL, slices[0].size() - 2ULL) };
+                while(!sec.empty() && (sec.front() == ' ' || sec.front() == '\t')) sec.remove_prefix(1ULL);
+                while(!sec.empty() && (sec.back() == ' ' || sec.back() == '\t')) sec.remove_suffix(1ULL);
+                currentSection.assign(sec.data(), sec.size());
+
+                if(currentSection.starts_with("ai.roles.") && currentSection.size() > 9ULL)
                 {
-                    const std::string roleName{ section.substr(9ULL) };
+                    const std::string roleName{ currentSection.substr(9ULL) };
                     cfg.m_roles[roleName].m_name = roleName;
                 }
 
                 continue;
             }
 
-            const size_t eq{ line.find('=') };
-            if(eq == std::string_view::npos) continue;
+            if(eq != std::string_view::npos && !slices[1].empty())
+            {
+                entries.push_back(RawEntry{ currentSection, std::string{ slices[1] }, std::string{ slices[2] } });
+            }
+        }
 
-            const std::string_view key{ trimConfigLine(line.substr(0ULL, eq)) };
-            const std::string_view val{ trimConfigLine(line.substr(eq + 1ULL)) };
+        struct BoolSlot
+        { std::string_view m_sec; std::string_view m_key; bool* m_dst; };
+        const std::array<BoolSlot, 10> boolSlots{{
+            { "ai.llm",                "prefix_caching",     &cfg.m_llm.m_prefixCaching },
+            { "ai.context",            "enabled",            &cfg.m_context.m_enabled },
+            { "ai.context",            "ast",                &cfg.m_context.m_includeAst },
+            { "ai.context",            "code_complexity",    &cfg.m_context.m_includeCodeComplexity },
+            { "ai.context",            "duplicate_code",     &cfg.m_context.m_includeDuplicateCode },
+            { "ai.context",            "function_depth",     &cfg.m_context.m_includeFunctionDepth },
+            { "ai.context.violations", "directed_diamond",   &cfg.m_context.m_violationDirectedDiamond },
+            { "ai.context.violations", "duplicate_call",     &cfg.m_context.m_violationDuplicateCall },
+            { "ai.context.violations", "pure_linear_chain",  &cfg.m_context.m_violationPureLinearChain },
+            { "ai.context.violations", "short_function",     &cfg.m_context.m_violationShortFunction },
+        }};
 
-            if(section == "ai")
-            {
-                if(key == "base_system_prompt") cfg.m_baseSystemPrompt = unescapeTomlString(val);
-            }
-            else if(section == "ai.llm")
-            {
-                if(key == "model_path") cfg.m_llm.m_modelPath = unescapeTomlString(val);
-                else if(key == "max_context_tokens") cfg.m_llm.m_maxContextTokens = parseU32(val, cfg.m_llm.m_maxContextTokens);
-                else if(key == "max_output_tokens") cfg.m_llm.m_maxOutputTokens = parseU32(val, cfg.m_llm.m_maxOutputTokens);
-                else if(key == "kv_cache_memory_mb") cfg.m_llm.m_kvCacheMemoryMb = parseU32(val, cfg.m_llm.m_kvCacheMemoryMb);
-                else if(key == "kv_cache_dtype") cfg.m_llm.m_kvCacheDtype = unescapeTomlString(val);
-                else if(key == "offload_config") cfg.m_llm.m_offloadConfigJson = unescapeTomlString(val);
-                else if(key == "threads") cfg.m_llm.m_threads = parseU32(val, cfg.m_llm.m_threads);
-                else if(key == "gpu_layers") cfg.m_llm.m_gpuLayers = parseI32(val, cfg.m_llm.m_gpuLayers);
-                else if(key == "temperature") cfg.m_llm.m_temperature = parseFloat(val, cfg.m_llm.m_temperature);
-                else if(key == "prefix_caching") cfg.m_llm.m_prefixCaching = parseBool(val, cfg.m_llm.m_prefixCaching);
-                else if(key == "fim_window_bytes") cfg.m_llm.m_fimWindowBytes = parseU32(val, cfg.m_llm.m_fimWindowBytes);
-                else if(key == "fim_max_tokens") cfg.m_llm.m_fimMaxTokens = parseU32(val, cfg.m_llm.m_fimMaxTokens);
-            }
-            else if(section == "ai.context")
-            {
-                if(key == "enabled") cfg.m_context.m_enabled = parseBool(val, cfg.m_context.m_enabled);
-                else if(key == "ast") cfg.m_context.m_includeAst = parseBool(val, cfg.m_context.m_includeAst);
-                else if(key == "code_complexity") cfg.m_context.m_includeCodeComplexity = parseBool(val, cfg.m_context.m_includeCodeComplexity);
-                else if(key == "duplicate_code") cfg.m_context.m_includeDuplicateCode = parseBool(val, cfg.m_context.m_includeDuplicateCode);
-                else if(key == "function_depth") cfg.m_context.m_includeFunctionDepth = parseBool(val, cfg.m_context.m_includeFunctionDepth);
-            }
-            else if(section == "ai.context.violations")
-            {
-                if(key == "directed_diamond") cfg.m_context.m_violationDirectedDiamond = parseBool(val, cfg.m_context.m_violationDirectedDiamond);
-                else if(key == "duplicate_call") cfg.m_context.m_violationDuplicateCall = parseBool(val, cfg.m_context.m_violationDuplicateCall);
-                else if(key == "pure_linear_chain") cfg.m_context.m_violationPureLinearChain = parseBool(val, cfg.m_context.m_violationPureLinearChain);
-                else if(key == "short_function") cfg.m_context.m_violationShortFunction = parseBool(val, cfg.m_context.m_violationShortFunction);
-            }
-            else if(section == "ai.commands")
-            {
-                if(!key.empty()) cfg.m_commands[std::string{ key }] = unescapeTomlString(val);
-            }
-            else if(section.starts_with("ai.roles.") && section.size() > 9ULL)
-            {
-                const std::string roleName{ section.substr(9ULL) };
-                AgentRole& role{ cfg.m_roles[roleName] };
-                role.m_name = roleName;
+        struct U32Slot
+        { std::string_view m_key; uint32_t* m_dst; };
+        const std::array<U32Slot, 6> u32Slots{{
+            { "max_context_tokens", &cfg.m_llm.m_maxContextTokens },
+            { "max_output_tokens",  &cfg.m_llm.m_maxOutputTokens },
+            { "kv_cache_memory_mb", &cfg.m_llm.m_kvCacheMemoryMb },
+            { "threads",            &cfg.m_llm.m_threads },
+            { "fim_window_bytes",   &cfg.m_llm.m_fimWindowBytes },
+            { "fim_max_tokens",     &cfg.m_llm.m_fimMaxTokens },
+        }};
 
-                if(key == "system_prompt") role.m_systemPrompt = unescapeTomlString(val);
-                else if(key == "read_dirs") role.m_readDirs = parseTomlStringArray(val);
-                else if(key == "write_dirs") role.m_writeDirs = parseTomlStringArray(val);
-                else if(key == "deny_dirs") role.m_denyDirs = parseTomlStringArray(val);
-                else if(key == "allowed_commands") role.m_allowedCommands = parseTomlStringArray(val);
+        for (const RawEntry& e : entries)
+        {
+            for (const BoolSlot& bs : boolSlots)
+            {
+                if(e.m_section == bs.m_sec && e.m_key == bs.m_key)
+                {
+                    *bs.m_dst = parseTomlBoolValue(e.m_val, *bs.m_dst);
+                }
             }
+
+            if(e.m_section == "ai.llm")
+            {
+                for (const U32Slot& us : u32Slots)
+                {
+                    if(e.m_key == us.m_key)
+                    {
+                        *us.m_dst = parseTomlU32Value(e.m_val, *us.m_dst);
+                    }
+                }
+                if(e.m_key == "gpu_layers")
+                {
+                    cfg.m_llm.m_gpuLayers = parseTomlI32Value(e.m_val, cfg.m_llm.m_gpuLayers);
+                }
+                else if(e.m_key == "temperature")
+                {
+                    cfg.m_llm.m_temperature = parseTomlFloatValue(e.m_val, cfg.m_llm.m_temperature);
+                }
+            }
+
+            std::string* strTarget{ nullptr };
+            std::vector<std::string>* arrTarget{ nullptr };
+
+            if(e.m_section == "ai" && e.m_key == "base_system_prompt") strTarget = &cfg.m_baseSystemPrompt;
+            else if(e.m_section == "ai.llm" && e.m_key == "model_path") strTarget = &cfg.m_llm.m_modelPath;
+            else if(e.m_section == "ai.llm" && e.m_key == "kv_cache_dtype") strTarget = &cfg.m_llm.m_kvCacheDtype;
+            else if(e.m_section == "ai.llm" && e.m_key == "offload_config") strTarget = &cfg.m_llm.m_offloadConfigJson;
+            else if(e.m_section == "ai.commands") strTarget = &cfg.m_commands[e.m_key];
+            else if(e.m_section.starts_with("ai.roles.") && e.m_section.size() > 9ULL)
+            {
+                AgentRole& role{ cfg.m_roles[e.m_section.substr(9ULL)] };
+                if(e.m_key == "system_prompt") strTarget = &role.m_systemPrompt;
+                else if(e.m_key == "read_dirs") arrTarget = &role.m_readDirs;
+                else if(e.m_key == "write_dirs") arrTarget = &role.m_writeDirs;
+                else if(e.m_key == "deny_dirs") arrTarget = &role.m_denyDirs;
+                else if(e.m_key == "allowed_commands") arrTarget = &role.m_allowedCommands;
+            }
+
+            if(strTarget != nullptr) *strTarget = unescapeTomlString(e.m_val);
+
+            if(arrTarget != nullptr) *arrTarget = parseTomlStringArray(e.m_val);
         }
 
         return cfg;
@@ -493,85 +585,152 @@ namespace rogue
 
     std::string serializeAiConfig(const AiConfig& config)
     {
-        auto boolStr = [](const bool b) noexcept -> const char*
-        { return b ? "true" : "false"; };
+        struct TomlLine
+        {
+            std::string m_header{};
+            std::string m_key{};
+            std::string m_rawLiteral{};
+            std::string_view m_escapedString{};
 
-        std::ostringstream out{};
-        out << "[ai]\n";
-        out << "base_system_prompt = \"" << escapeTomlString(config.m_baseSystemPrompt) << "\"\n\n";
+            bool m_isQuotedString{ false };
+            const std::vector<std::string>* m_arrayPtr{ nullptr };
+        };
 
-        out << "[ai.llm]\n";
-        out << "model_path = \"" << escapeTomlString(config.m_llm.m_modelPath) << "\"\n";
-        out << "max_context_tokens = " << config.m_llm.m_maxContextTokens << "\n";
-        out << "max_output_tokens = " << config.m_llm.m_maxOutputTokens << "\n";
+        std::vector<TomlLine> lines{};
+        lines.reserve(48ULL);
 
-        out << "kv_cache_memory_mb = " << config.m_llm.m_kvCacheMemoryMb << "\n";
-        out << "kv_cache_dtype = \"" << escapeTomlString(config.m_llm.m_kvCacheDtype) << "\"\n";
-        out << "offload_config = \"" << escapeTomlString(config.m_llm.m_offloadConfigJson) << "\"\n";
-        out << "threads = " << config.m_llm.m_threads << "\n";
+        lines.push_back(TomlLine{ "[ai]", "base_system_prompt", {}, config.m_baseSystemPrompt, true, nullptr });
+        lines.push_back(TomlLine{ "[ai.llm]", "model_path", {}, config.m_llm.m_modelPath, true, nullptr });
+        lines.push_back(TomlLine{ {}, "max_context_tokens", std::to_string(config.m_llm.m_maxContextTokens), {}, false, nullptr });
+        lines.push_back(TomlLine{ {}, "max_output_tokens", std::to_string(config.m_llm.m_maxOutputTokens), {}, false, nullptr });
 
-        out << "gpu_layers = " << config.m_llm.m_gpuLayers << "\n";
-        out << "temperature = " << config.m_llm.m_temperature << "\n";
-        out << "prefix_caching = " << boolStr(config.m_llm.m_prefixCaching) << "\n";
-        out << "fim_window_bytes = " << config.m_llm.m_fimWindowBytes << "\n";
+        lines.push_back(TomlLine{ {}, "kv_cache_memory_mb", std::to_string(config.m_llm.m_kvCacheMemoryMb), {}, false, nullptr });
+        lines.push_back(TomlLine{ {}, "kv_cache_dtype", {}, config.m_llm.m_kvCacheDtype, true, nullptr });
+        lines.push_back(TomlLine{ {}, "offload_config", {}, config.m_llm.m_offloadConfigJson, true, nullptr });
+        lines.push_back(TomlLine{ {}, "threads", std::to_string(config.m_llm.m_threads), {}, false, nullptr });
 
-        out << "fim_max_tokens = " << config.m_llm.m_fimMaxTokens << "\n\n";
+        lines.push_back(TomlLine{ {}, "gpu_layers", std::to_string(config.m_llm.m_gpuLayers), {}, false, nullptr });
 
-        out << "[ai.context]\n";
-        out << "enabled = " << boolStr(config.m_context.m_enabled) << "\n";
-        out << "ast = " << boolStr(config.m_context.m_includeAst) << "\n";
-        out << "code_complexity = " << boolStr(config.m_context.m_includeCodeComplexity) << "\n";
+        std::ostringstream tempSs{};
+        tempSs << config.m_llm.m_temperature;
+        lines.push_back(TomlLine{ {}, "temperature", tempSs.str(), {}, false, nullptr });
+        lines.push_back(TomlLine{ {}, "prefix_caching", config.m_llm.m_prefixCaching ? "true" : "false", {}, false, nullptr });
 
-        out << "duplicate_code = " << boolStr(config.m_context.m_includeDuplicateCode) << "\n";
-        out << "function_depth = " << boolStr(config.m_context.m_includeFunctionDepth) << "\n\n";
+        lines.push_back(TomlLine{ {}, "fim_window_bytes", std::to_string(config.m_llm.m_fimWindowBytes), {}, false, nullptr });
+        lines.push_back(TomlLine{ {}, "fim_max_tokens", std::to_string(config.m_llm.m_fimMaxTokens), {}, false, nullptr });
 
-        out << "[ai.context.violations]\n";
-        out << "directed_diamond = " << boolStr(config.m_context.m_violationDirectedDiamond) << "\n";
-        out << "duplicate_call = " << boolStr(config.m_context.m_violationDuplicateCall) << "\n";
-        out << "pure_linear_chain = " << boolStr(config.m_context.m_violationPureLinearChain) << "\n";
+        lines.push_back(TomlLine{ "[ai.context]", "enabled", config.m_context.m_enabled ? "true" : "false", {}, false, nullptr });
+        lines.push_back(TomlLine{ {}, "ast", config.m_context.m_includeAst ? "true" : "false", {}, false, nullptr });
+        lines.push_back(TomlLine{ {}, "code_complexity", config.m_context.m_includeCodeComplexity ? "true" : "false", {}, false, nullptr });
+        lines.push_back(TomlLine{ {}, "duplicate_code", config.m_context.m_includeDuplicateCode ? "true" : "false", {}, false, nullptr });
 
-        out << "short_function = " << boolStr(config.m_context.m_violationShortFunction) << "\n\n";
+        lines.push_back(TomlLine{ {}, "function_depth", config.m_context.m_includeFunctionDepth ? "true" : "false", {}, false, nullptr });
 
-        out << "[ai.commands]\n";
+        lines.push_back(TomlLine{ "[ai.context.violations]", "directed_diamond", config.m_context.m_violationDirectedDiamond ? "true" : "false", {}, false, nullptr });
+        lines.push_back(TomlLine{ {}, "duplicate_call", config.m_context.m_violationDuplicateCall ? "true" : "false", {}, false, nullptr });
+        lines.push_back(TomlLine{ {}, "pure_linear_chain", config.m_context.m_violationPureLinearChain ? "true" : "false", {}, false, nullptr });
+        lines.push_back(TomlLine{ {}, "short_function", config.m_context.m_violationShortFunction ? "true" : "false", {}, false, nullptr });
+
+        bool firstCmd{ true };
         for (const auto& [cmdKey, cmdVal] : config.m_commands)
         {
-            out << cmdKey << " = \"" << escapeTomlString(cmdVal) << "\"\n";
+            lines.push_back(TomlLine{ firstCmd ? "[ai.commands]" : "", cmdKey, {}, cmdVal, true, nullptr });
+            firstCmd = false;
         }
-
-        out << "\n";
+        if(firstCmd)
+        {
+            lines.push_back(TomlLine{ "[ai.commands]", {}, {}, {}, false, nullptr });
+        }
 
         for (const auto& [roleName, role] : config.m_roles)
         {
-            out << "[ai.roles." << roleName << "]\n";
+            std::string hdr{ "[ai.roles." + roleName + "]" };
             if(!role.m_systemPrompt.empty())
             {
-                out << "system_prompt = \"" << escapeTomlString(role.m_systemPrompt) << "\"\n";
+                lines.push_back(TomlLine{ std::move(hdr), "system_prompt", {}, role.m_systemPrompt, true, nullptr });
+                hdr.clear();
             }
 
             if(!role.m_readDirs.empty())
             {
-                out << "read_dirs = " << formatTomlStringArray(role.m_readDirs) << "\n";
+                lines.push_back(TomlLine{ std::move(hdr), "read_dirs", {}, {}, false, &role.m_readDirs });
+                hdr.clear();
             }
 
             if(!role.m_writeDirs.empty())
             {
-                out << "write_dirs = " << formatTomlStringArray(role.m_writeDirs) << "\n";
+                lines.push_back(TomlLine{ std::move(hdr), "write_dirs", {}, {}, false, &role.m_writeDirs });
+                hdr.clear();
             }
 
             if(!role.m_denyDirs.empty())
             {
-                out << "deny_dirs = " << formatTomlStringArray(role.m_denyDirs) << "\n";
+                lines.push_back(TomlLine{ std::move(hdr), "deny_dirs", {}, {}, false, &role.m_denyDirs });
+                hdr.clear();
             }
 
             if(!role.m_allowedCommands.empty())
             {
-                out << "allowed_commands = " << formatTomlStringArray(role.m_allowedCommands) << "\n";
+                lines.push_back(TomlLine{ std::move(hdr), "allowed_commands", {}, {}, false, &role.m_allowedCommands });
+                hdr.clear();
             }
 
-            out << "\n";
+            if(!hdr.empty())
+            {
+                lines.push_back(TomlLine{ std::move(hdr), {}, {}, {}, false, nullptr });
+            }
         }
 
+        std::ostringstream out{};
+        bool anyEmitted{ false };
+        for (const TomlLine& ln : lines)
+        {
+            if(!ln.m_header.empty())
+            {
+                if(anyEmitted) out << "\n";
+
+                out << ln.m_header << "\n";
+                anyEmitted = true;
+            }
+
+            if(ln.m_key.empty()) continue;
+
+            out << ln.m_key << " = ";
+            if(ln.m_isQuotedString)
+            {
+                out << "\"" << escapeTomlString(ln.m_escapedString) << "\"\n";
+            }
+            else if(ln.m_arrayPtr != nullptr)
+            {
+                out << formatTomlStringArray(*ln.m_arrayPtr) << "\n";
+            }
+            else
+            {
+                out << ln.m_rawLiteral << "\n";
+            }
+        }
         return out.str();
+    }
+
+    bool writeSerializedAiConfigFile(const std::filesystem::path& configFilePath, const std::string_view serializedToml)
+    {
+        std::error_code ec{};
+        if(configFilePath.has_parent_path())
+        {
+            std::filesystem::create_directories(configFilePath.parent_path(), ec);
+            if(ec) return false;
+        }
+
+        std::ofstream out{ configFilePath, std::ios::binary | std::ios::trunc };
+        if(!out.is_open()) return false;
+
+        if(!serializedToml.empty())
+        {
+            out.write(serializedToml.data(), static_cast<std::streamsize>(serializedToml.size()));
+        }
+
+        out.flush();
+        return out.good();
     }
 
     AiConfig loadOrCreateAiConfig(const std::filesystem::path& workspaceRoot)
@@ -590,26 +749,15 @@ namespace rogue
         }
 
         const AiConfig defaults{ makeDefaultAiConfig() };
-        (void)saveAiConfig(workspaceRoot, defaults);
+        const std::string serialized{ serializeAiConfig(defaults) };
+        (void)writeSerializedAiConfigFile(cfgPath, serialized);
         return defaults;
     }
 
     bool saveAiConfig(const std::filesystem::path& workspaceRoot, const AiConfig& config)
     {
         const std::filesystem::path cfgPath{ resolveAiConfigPath(workspaceRoot) };
-        std::error_code ec{};
-        if(cfgPath.has_parent_path())
-        {
-            std::filesystem::create_directories(cfgPath.parent_path(), ec);
-            if(ec) return false;
-        }
-
-        std::ofstream out{ cfgPath, std::ios::binary | std::ios::trunc };
-        if(!out.is_open()) return false;
-
-        const std::string text{ serializeAiConfig(config) };
-        out.write(text.data(), static_cast<std::streamsize>(text.size()));
-        out.flush();
-        return out.good();
+        const std::string serialized{ serializeAiConfig(config) };
+        return writeSerializedAiConfigFile(cfgPath, serialized);
     }
 }

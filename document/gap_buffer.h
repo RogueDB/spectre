@@ -1,5 +1,5 @@
-#ifndef GAP_BUFFER_H
-#define GAP_BUFFER_H
+#ifndef DOCUMENT_GAP_BUFFER_H
+#define DOCUMENT_GAP_BUFFER_H
 
 #include <cstddef>
 #include <string>
@@ -8,42 +8,50 @@
 
 namespace rogue
 {
+    [[nodiscard]] constexpr bool isUtf8Continuation(const char byte) noexcept
+    {
+        return (static_cast<unsigned char>(byte) & 0xC0U) == 0x80U;
+    }
+
     class GapBuffer
     {
     public:
-        explicit GapBuffer(size_t initialCapacity = 1024ULL * 1024ULL); // 1MB default
+        explicit GapBuffer(size_t initialCapacity = 4096ULL);
 
         void clear() noexcept;
+        void releaseAllocation() noexcept;
 
-        // Byte & UTF-8 insertion
         void insert(char byte);
         void insert(std::string_view utf8Text);
         void insertCodepoint(char32_t codepoint);
 
-        // Codepoint-aware & range deletion
-        void deleteBeforeCursor() noexcept; // Backspace (1 UTF-8 codepoint)
-        void deleteAtCursor() noexcept;     // Delete (1 UTF-8 codepoint)
-        void deleteBytes(size_t startByte, size_t endByte);
+        size_t deleteBeforeCursor() noexcept;
+        size_t deleteAtCursor() noexcept;
+        size_t deleteBytes(size_t startByte, size_t endByte);
 
-        // Cursor movement (in UTF-8 byte offsets)
         void moveCursor(size_t byteOffset);
 
+        [[nodiscard]] size_t cursorOffset() const noexcept
+        { return m_gapStart; }
         [[nodiscard]] size_t logicalSize() const noexcept;
-        [[nodiscard]] bool empty() const noexcept { return logicalSize() == 0ULL; }
-        [[nodiscard]] char operator[](size_t byteIndex) const;
+        [[nodiscard]] size_t allocatedBytes() const noexcept
+        { return m_buffer.capacity(); }
 
-        // Contiguous segments before and after the gap (zero-copy I/O & parsing)
+        [[nodiscard]] bool empty() const noexcept
+        { return logicalSize() == 0ULL; }
+
+        [[nodiscard]] char operator[](size_t byteIndex) const noexcept;
+
         [[nodiscard]] std::string_view prefix() const noexcept;
         [[nodiscard]] std::string_view suffix() const noexcept;
         [[nodiscard]] std::string toString() const;
 
-        // UTF-8 boundary & decoding helpers
         [[nodiscard]] size_t nextCodepointOffset(size_t byteOffset) const noexcept;
         [[nodiscard]] size_t prevCodepointOffset(size_t byteOffset) const noexcept;
         [[nodiscard]] char32_t codepointAt(size_t byteOffset, size_t* outNextOffset = nullptr) const noexcept;
 
     private:
-        std::vector<char> m_buffer;
+        std::vector<char> m_buffer{};
         size_t m_gapStart{ 0ULL };
         size_t m_gapEnd{ 0ULL };
 
@@ -51,4 +59,4 @@ namespace rogue
     };
 }
 
-#endif // GAP_BUFFER_H
+#endif // DOCUMENT_GAP_BUFFER_H

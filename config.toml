@@ -4,74 +4,80 @@
 [aliases]
 feature = [
 	"util", "exec", "--", "bash", "-c",
-	"""
-	set -euo popefail
-	
+	'''
+	set -euo pipefail
+
 	if [ -z "${1:-}" ]; then
-		echo "Usage: jj land \\"<commit_message>\\" (eg. jj land \\"feat: add payment webhook\\")"
+		echo 'Usage: jj feature "<commit_message>" (e.g., jj feature "feat: add payment webhook")'
 		exit 1
 	fi
-	
+
 	MSG="$1"
-	
+
 	# Verify there are commits to squash.
 	if [ -z "$(jj log -r 'latest+::@' --no-graph -T 'commit_id')" ]; then
 		echo "Error: No commits to squash in feature branch."
 		exit 1
 	fi
-	
-	# Squash all commits in feature branch to single commit.
-	jj squash --from 'latest+::@' --into 'latest+'
-	
+
+	# Squash descendant commits into latest+ only if there is more than one commit.
+	if [ -n "$(jj log -r '(latest+::@) ~ latest+' --no-graph -T 'commit_id')" ]; then
+		jj squash --from '(latest+::@) ~ latest+' --into 'latest+'
+	fi
+
 	# Set final feature message (becomes bullet point in release notes)
-	jj describe -m 'latest+' -m "$MSG"
-	
+	jj describe -r 'latest+' -m "$MSG"
+
 	# Advance latest to feature commit and push
 	jj bookmark set latest -r 'latest+'
 	jj git push -b latest
-	
-	echo "Created and pushed: $MSG" 
-	"""
+
+	jj new latest
+
+	echo "Created and pushed: $MSG"
+	''',
+	"--",
 ]
 
 release = [
 	"util", "exec", "--", "bash", "-c",
-	"""
+	'''
 	set -euo pipefail
-	
+
 	if [ -z "${1:-}" ]; then
-		echo "Usage: jj release <version> (eg., jj release v1.0.0)"
+		echo "Usage: jj release <version> (e.g., jj release v1.0.0)"
 		exit 1
 	fi
-	
+
 	VERSION="$1"
-	
+
 	if [ -z "$(jj log -r 'stable..latest' --no-graph -T 'commit_id')" ]; then
 		echo "Error: latest has no new commits ahead of stable."
 		exit 1
 	fi
-	
-	# Capture all feature commit subjects (oldest -> newest) BEFORE squashing
+
+	# Capture all feature commit subjects (oldest -> newest)
 	RELEASE_NOTES=$(jj log -r 'stable..latest' --reversed --no-graph -T '"- " ++ description.first_line() ++ "\n"')
 
 	# Merge commit with 'stable' as first parent and 'latest' as second parent
 	jj new stable latest -m "$(printf "release %s\n\n%s" "$VERSION" "$RELEASE_NOTES")"
-	
+
 	# Create an annotated Git tag containing the same release notes
 	RELEASE_COMMIT=$(jj log -r @ --no-graph -T 'commit_id')
 	git tag -a "$VERSION" -m "$(printf "Release %s\n\n%s" "$VERSION" "$RELEASE_NOTES")" "$RELEASE_COMMIT"
-	
-	# Import tag into jj and marks it immutable
+
+	# Import tag into jj and mark it immutable
 	jj git import
-	
+
 	# Advance stable onto the release commit
-	jj bookmark set stable -r "$VERSION"
+	jj bookmark set stable -r "$RELEASE_COMMIT"
 	jj git push -b stable
 	git push origin "$VERSION"
-	
-	jj edit latest
-	
+
+	jj new latest
+
 	echo "Successfully cut and released $VERSION"
 	echo "$RELEASE_NOTES"
-	"""
+	''',
+	"--",
 ]

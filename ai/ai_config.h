@@ -5,11 +5,12 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "algorithms/metrics.h"
+#include "analysis/metrics.h"
 
 namespace rogue
 {
@@ -25,29 +26,19 @@ namespace rogue
         std::string m_modelPath{};
         uint32_t m_maxContextTokens{ 32768U };
         uint32_t m_maxOutputTokens{ 4096U };
-        uint32_t m_kvCacheMemoryMb{ 2048U };     // 2.0 GiB default (fits 32k context)
+        uint32_t m_kvCacheMemoryMb{ 2048U };
 
-
-
-
-
-
-
-
-        std::string m_kvCacheDtype{ "auto" };    // "auto", "bfloat16", "fp8", "fp8_e4m3"
-        std::string m_offloadConfigJson{};       // Optional llm_model_params.offload_config JSON
-
-
+        std::string m_kvCacheDtype{ "auto" };
+        std::string m_offloadConfigJson{};
         uint32_t m_fimWindowBytes{ 4096U };
         uint32_t m_fimMaxTokens{ 256U };
-        uint32_t m_threads{ 0U };
 
+        uint32_t m_threads{ 0U };
         int32_t m_gpuLayers{ -1 };
         float m_temperature{ 0.2f };
         bool m_prefixCaching{ true };
     };
 
-    // Opt-in by default; explicit opt-out in .spectre/ai.toml
     struct AiContextConfig
     {
         bool m_enabled{ true };
@@ -91,9 +82,21 @@ namespace rogue
         [[nodiscard]] std::optional<std::string> resolveCommand(const AgentRole& role, std::string_view commandKey) const;
     };
 
-    // --- Path Normalization & Longest-Prefix ACL Resolution ---
-    [[nodiscard]] std::optional<std::string> normalizeWorkspaceRelativePath(std::string_view rawPath, std::string_view workspaceRoot = ".");
+    // Pure leaf helpers (outDegree == 0, zero lambdas, zero directed diamonds)
+    [[nodiscard]] std::string_view trimConfigLine(std::string_view sv) noexcept;
+    [[nodiscard]] bool parseTomlBoolValue(std::string_view sv, bool fallback) noexcept;
+    [[nodiscard]] uint32_t parseTomlU32Value(std::string_view sv, uint32_t fallback) noexcept;
+    [[nodiscard]] int32_t parseTomlI32Value(std::string_view sv, int32_t fallback) noexcept;
 
+    [[nodiscard]] float parseTomlFloatValue(std::string_view sv, float fallback) noexcept;
+    [[nodiscard]] std::string escapeTomlString(std::string_view raw);
+    [[nodiscard]] std::string unescapeTomlString(std::string_view trimmedRaw);
+    [[nodiscard]] std::vector<std::string> parseTomlStringArray(std::string_view trimmedRaw);
+
+    [[nodiscard]] std::string formatTomlStringArray(std::span<const std::string> items);
+
+    // Path normalization & longest-prefix ACL resolution
+    [[nodiscard]] std::optional<std::string> normalizeWorkspaceRelativePath(std::string_view rawPath, std::string_view workspaceRoot = ".");
     [[nodiscard]] bool pathMatchesRulePrefix(std::string_view normalizedTarget, std::string_view normalizedRule) noexcept;
 
     [[nodiscard]] PathPermission resolvePathPermission(
@@ -112,22 +115,17 @@ namespace rogue
         std::string_view workspaceRoot = ".");
 
     [[nodiscard]] bool isCommandAllowedForRole(const AgentRole& role, std::string_view commandKey) noexcept;
+    [[nodiscard]] bool llmEngineConfigRequiresReload(const LlmEngineConfig& a, const LlmEngineConfig& b) noexcept;
 
-    // --- TOML Serialization / Parsing Helpers ---
-    [[nodiscard]] std::string_view trimConfigLine(std::string_view sv) noexcept;
-    [[nodiscard]] std::string escapeTomlString(std::string_view raw);
-    [[nodiscard]] std::string unescapeTomlString(std::string_view raw);
-
-    [[nodiscard]] std::vector<std::string> parseTomlStringArray(std::string_view raw);
-    [[nodiscard]] std::string formatTomlStringArray(const std::vector<std::string>& items);
-
-    // --- Config Lifecycle (.spectre/ai.toml) ---
+    // Config lifecycle (.spectre/ai.toml)
     [[nodiscard]] std::filesystem::path resolveAiConfigPath(const std::filesystem::path& workspaceRoot);
     [[nodiscard]] AiConfig makeDefaultAiConfig();
     [[nodiscard]] AiConfig parseAiConfig(std::string_view tomlText);
-
     [[nodiscard]] std::string serializeAiConfig(const AiConfig& config);
+
+    [[nodiscard]] bool writeSerializedAiConfigFile(const std::filesystem::path& configFilePath, std::string_view serializedToml);
     [[nodiscard]] AiConfig loadOrCreateAiConfig(const std::filesystem::path& workspaceRoot);
+
     [[nodiscard]] bool saveAiConfig(const std::filesystem::path& workspaceRoot, const AiConfig& config);
 }
 

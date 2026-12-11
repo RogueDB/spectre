@@ -1,10 +1,7 @@
-#include "window.h"
+#include "view/window.h"
 
 #include <algorithm>
 #include <cstdio>
-#include <cstdlib>
-#include <filesystem>
-#include <system_error>
 #include <utility>
 #include <utf8proc.h>
 
@@ -12,112 +9,164 @@
 
 namespace rogue
 {
-    namespace
+    char32_t sanitizeDisplayCodepoint(const char32_t cp) noexcept
     {
-        constexpr uint32_t kTabStopWidth{ 4U };
+        if(cp == U'\t' || cp == U'\n' || cp == U'\r') return cp;
 
-        [[nodiscard]] inline char32_t sanitizeDisplayCodepoint(const char32_t cp) noexcept
+        if(cp < 0x20U || (cp >= 0x7FU && cp <= 0x9FU) || (cp >= 0xD800U && cp <= 0xDFFFU) || cp > 0x10FFFFU)
         {
-            if (cp == U'\t' || cp == U'\n' || cp == U'\r') return cp;
-            if (cp < 0x20U || (cp >= 0x7FU && cp <= 0x9FU) ||
-                (cp >= 0xD800U && cp <= 0xDFFFU) || cp > 0x10FFFFU)
-            {
+            return 0xFFFDU;
+        }
+
+        if(cp < 0x7FU) return cp;
+
+        if((cp >= 0xFDD0U && cp <= 0xFDEFU) || (cp & 0xFFFEU) == 0xFFFEU)
+        {
+            return 0xFFFDU;
+        }
+
+        const auto cat{ utf8proc_category(static_cast<utf8proc_int32_t>(cp)) };
+        switch(cat)
+        {
+        case UTF8PROC_CATEGORY_CC:
+        case UTF8PROC_CATEGORY_CF:
+        case UTF8PROC_CATEGORY_CS:
+        case UTF8PROC_CATEGORY_CN:
+
+        case UTF8PROC_CATEGORY_MN:
+        case UTF8PROC_CATEGORY_MC:
+        case UTF8PROC_CATEGORY_ME:
+        case UTF8PROC_CATEGORY_ZL:
+
+        case UTF8PROC_CATEGORY_ZP:
                 return 0xFFFDU;
-            }
-            if (cp < 0x7FU) return cp;
-            if ((cp >= 0xFDD0U && cp <= 0xFDEFU) || (cp & 0xFFFEU) == 0xFFFEU)
-            {
-                return 0xFFFDU;
-            }
-
-            const auto cat{ utf8proc_category(static_cast<utf8proc_int32_t>(cp)) };
-            switch (cat)
-            {
-                case UTF8PROC_CATEGORY_CC:
-                case UTF8PROC_CATEGORY_CF:
-                case UTF8PROC_CATEGORY_CS:
-                case UTF8PROC_CATEGORY_CN:
-                case UTF8PROC_CATEGORY_MN:
-                case UTF8PROC_CATEGORY_MC:
-                case UTF8PROC_CATEGORY_ME:
-                case UTF8PROC_CATEGORY_ZL:
-                case UTF8PROC_CATEGORY_ZP:
-                    return 0xFFFDU;
-                default:
-                    break;
-            }
-
-            return (utf8proc_charwidth(static_cast<utf8proc_int32_t>(cp)) > 0) ? cp : 0xFFFDU;
+        default:
+                break;
         }
 
-        [[nodiscard]] inline uint32_t computeGlyphDisplayWidth(const char32_t rawCodepoint, const uint32_t currentColumn) noexcept
+        return (utf8proc_charwidth(static_cast<utf8proc_int32_t>(cp)) > 0) ? cp : 0xFFFDU;
+    }
+
+    uint32_t computeGlyphDisplayWidth(const char32_t rawCodepoint, const uint32_t currentColumn) noexcept
+    {
+        if(rawCodepoint == U'\t')
         {
-            if (rawCodepoint == U'\t')
-            {
-                return kTabStopWidth - (currentColumn % kTabStopWidth);
-            }
-            const char32_t codepoint{ sanitizeDisplayCodepoint(rawCodepoint) };
-            if (codepoint < 0x80U)
-            {
-                return 1U;
-            }
-            const int32_t width{ utf8proc_charwidth(static_cast<utf8proc_int32_t>(codepoint)) };
-            return (width > 0) ? static_cast<uint32_t>(width) : 1U;
+            return kTabStopWidth - (currentColumn % kTabStopWidth);
         }
 
-        inline void setStyleBit(std::vector<uint64_t>& bitset, const uint32_t cellIndex, const bool enabled) noexcept
+        const char32_t cp{ sanitizeDisplayCodepoint(rawCodepoint) };
+        if(cp < 0x80U) return 1U;
+
+        const int32_t width{ utf8proc_charwidth(static_cast<utf8proc_int32_t>(cp)) };
+        return (width > 0) ? static_cast<uint32_t>(width) : 1U;
+    }
+
+    size_t clampCodepointOffset(const Buffer& doc, const size_t rawOffset) noexcept
+    {
+        const size_t totalBytes{ doc.m_data.logicalSize() };
+        size_t clamped{ std::min(rawOffset, totalBytes) };
+        if(clamped < totalBytes && isUtf8Continuation(doc.m_data[clamped]))
         {
-            const size_t word{ static_cast<size_t>(cellIndex) >> 6ULL };
-            if (word >= bitset.size()) return;
-            const uint64_t mask{ 1ULL << (cellIndex & 63U) };
-            if (enabled) bitset[word] |= mask;
-            else bitset[word] &= ~mask;
+            clamped = doc.m_data.prevCodepointOffset(clamped);
         }
 
-        [[nodiscard]] size_t clampCodepointOffset(const Buffer& doc, const size_t rawOffset) noexcept
+        return clamped;
+    }
+
+    bool isOffsetInVisualRanges(const std::span<const VisualRange> ranges, const size_t offset) noexcept
+    {
+        for (const VisualRange& r : ranges)
         {
-            const size_t totalBytes{ doc.m_data.logicalSize() };
-            size_t clamped{ std::min(rawOffset, totalBytes) };
-            if (clamped < totalBytes && (static_cast<uint8_t>(doc.m_data[clamped]) & 0xC0U) == 0x80U)
-            {
-                clamped = doc.m_data.prevCodepointOffset(clamped);
-            }
-            return clamped;
+            if(r.contains(offset)) return true;
         }
 
-        [[nodiscard]] bool offsetInRanges(const std::vector<VisualRange>& ranges, const size_t offset) noexcept
+        return false;
+    }
+
+    bool compareSecondaryCursorLess(const SecondaryCursor& a, const SecondaryCursor& b) noexcept
+    {
+        return a.m_offset < b.m_offset;
+    }
+
+    bool compareSecondaryCursorOffsetLess(const SecondaryCursor& c, const size_t offset) noexcept
+    {
+        return c.m_offset < offset;
+    }
+
+    Window::Window(const WindowId id, const BufferId bufferId) noexcept
+        : m_id(id)
+        , m_bufferId(bufferId)
+    {
+    }
+
+    void Window::bindBuffer(Buffer& prevDoc, Buffer& nextDoc) noexcept
+    {
+        if(m_bufferId == nextDoc.m_id)
         {
-            return std::any_of(
-                ranges.begin(),
-                ranges.end(),
-                [offset](const VisualRange& r) noexcept { return r.contains(offset); });
+            normalizeCursors(nextDoc, !m_multiCursorBadge);
+            nextDoc.m_data.moveCursor(m_cursorIndex);
+            return;
         }
+
+        prevDoc.m_savedCursorOffset = std::min(m_cursorIndex, prevDoc.m_data.logicalSize());
+        prevDoc.m_savedScrollOffset = m_scrollOffset;
+        prevDoc.m_savedPreferredColumn = m_preferredColumn;
+
+        clearSecondaryCursors();
+        invalidateCursorUndoBatches();
+        m_multiCursorBadge = false;
+        clearSelection();
+
+        m_bufferId = nextDoc.m_id;
+        m_cursorIndex = clampCodepointOffset(nextDoc, nextDoc.m_savedCursorOffset);
+        m_visualAnchor = m_cursorIndex;
+        m_scrollOffset = nextDoc.m_savedScrollOffset;
+
+        m_preferredColumn = nextDoc.m_savedPreferredColumn;
+        nextDoc.m_data.moveCursor(m_cursorIndex);
+    }
+
+    void Window::setBounds(
+        const uint32_t x,
+        const uint32_t y,
+        const uint32_t width,
+        const uint32_t height,
+        const uint32_t zIndex)
+    {
+        m_x = x;
+        m_y = y;
+        m_width = width;
+        m_height = height;
+
+        m_depth = zIndex;
+        m_back.resize(static_cast<size_t>(m_width) * static_cast<size_t>(m_height));
     }
 
     size_t Window::totalCursorCount() const noexcept
     {
-        const bool primaryOverlapsSecondary{ hasSecondaryCursorAt(m_cursorIndex) };
-        return m_secondaryCursors.size() + (primaryOverlapsSecondary ? 0ULL : 1ULL);
+        return m_secondaryCursors.size() + (hasSecondaryCursorAt(m_cursorIndex) ? 0ULL : 1ULL);
     }
 
     bool Window::hasSecondaryCursorAt(const size_t offset) const noexcept
     {
-        return std::any_of(
+        const auto it{ std::lower_bound(
             m_secondaryCursors.begin(),
             m_secondaryCursors.end(),
-            [offset](const SecondaryCursor& c) noexcept { return c.m_offset == offset; });
+            offset,
+            &compareSecondaryCursorOffsetLess) };
+        return it != m_secondaryCursors.end() && it->m_offset == offset;
     }
 
-    bool Window::addSecondaryCursor(const size_t offset, const uint32_t preferredColumn)
+    bool Window::addSecondaryCursor(const Buffer& doc, const size_t offset, const uint32_t preferredColumn)
     {
-        const size_t clamped{ m_document ? clampCodepointOffset(*m_document, offset) : offset };
-        auto it{ std::lower_bound(
+        const size_t clamped{ clampCodepointOffset(doc, offset) };
+        const auto it{ std::lower_bound(
             m_secondaryCursors.begin(),
             m_secondaryCursors.end(),
             clamped,
-            [](const SecondaryCursor& c, const size_t off) noexcept { return c.m_offset < off; }) };
+            &compareSecondaryCursorOffsetLess) };
 
-        if (it != m_secondaryCursors.end() && it->m_offset == clamped)
+        if(it != m_secondaryCursors.end() && it->m_offset == clamped)
         {
             return false;
         }
@@ -129,36 +178,37 @@ namespace rogue
 
     bool Window::removeSecondaryCursorAt(const size_t offset) noexcept
     {
-        auto it{ std::find_if(
+        const auto it{ std::lower_bound(
             m_secondaryCursors.begin(),
             m_secondaryCursors.end(),
-            [offset](const SecondaryCursor& c) noexcept { return c.m_offset == offset; }) };
-        if (it == m_secondaryCursors.end())
+            offset,
+            &compareSecondaryCursorOffsetLess) };
+        if(it == m_secondaryCursors.end() || it->m_offset != offset)
         {
             return false;
         }
+
         m_secondaryCursors.erase(it);
         invalidateCursorUndoBatches();
         return true;
     }
 
-    bool Window::toggleSecondaryCursor(const size_t offset, const uint32_t preferredColumn)
+    bool Window::toggleSecondaryCursor(const Buffer& doc, const size_t offset, const uint32_t preferredColumn)
     {
-        if (removeSecondaryCursorAt(offset))
-        {
-            return false;
-        }
-        addSecondaryCursor(offset, preferredColumn);
+        if(removeSecondaryCursorAt(offset)) return false;
+
+        addSecondaryCursor(doc, offset, preferredColumn);
         return true;
     }
 
     void Window::clearSecondaryCursors() noexcept
     {
-        if (!m_secondaryCursors.empty())
+        if(!m_secondaryCursors.empty())
         {
             m_secondaryCursors.clear();
             invalidateCursorUndoBatches();
         }
+
         clearPerCursorYanks();
     }
 
@@ -175,62 +225,61 @@ namespace rogue
         }
     }
 
-    void Window::normalizeCursors(const bool mergeWithPrimary) noexcept
+    void Window::normalizeCursors(const Buffer& doc, const bool mergeWithPrimary) noexcept
     {
-        if (m_document)
+        m_cursorIndex = clampCodepointOffset(doc, m_cursorIndex);
+        m_visualAnchor = clampCodepointOffset(doc, m_visualAnchor);
+        for (SecondaryCursor& c : m_secondaryCursors)
         {
-            m_cursorIndex = clampCodepointOffset(*m_document, m_cursorIndex);
-            m_visualAnchor = clampCodepointOffset(*m_document, m_visualAnchor);
-            for (SecondaryCursor& c : m_secondaryCursors)
-            {
-                c.m_offset = clampCodepointOffset(*m_document, c.m_offset);
-                c.m_visualAnchor = clampCodepointOffset(*m_document, c.m_visualAnchor);
-            }
+            c.m_offset = clampCodepointOffset(doc, c.m_offset);
+            c.m_visualAnchor = clampCodepointOffset(doc, c.m_visualAnchor);
         }
 
-        if (m_secondaryCursors.empty()) return;
+        if(m_secondaryCursors.empty()) return;
 
         const size_t beforeCount{ m_secondaryCursors.size() };
-        std::sort(
-            m_secondaryCursors.begin(),
-            m_secondaryCursors.end(),
-            [](const SecondaryCursor& a, const SecondaryCursor& b) noexcept { return a.m_offset < b.m_offset; });
+        std::sort(m_secondaryCursors.begin(), m_secondaryCursors.end(), &compareSecondaryCursorLess);
 
-        m_secondaryCursors.erase(
-            std::unique(
-                m_secondaryCursors.begin(),
-                m_secondaryCursors.end(),
-                [](const SecondaryCursor& a, const SecondaryCursor& b) noexcept { return a.m_offset == b.m_offset; }),
-            m_secondaryCursors.end());
-
-        if (mergeWithPrimary)
+        size_t writeIdx{ 0ULL };
+        for(size_t readIdx{ 0ULL }; readIdx < m_secondaryCursors.size(); ++readIdx)
         {
-            auto overlapIt{ std::find_if(
-                m_secondaryCursors.begin(),
-                m_secondaryCursors.end(),
-                [this](const SecondaryCursor& c) noexcept { return c.m_offset == m_cursorIndex; }) };
-            if (overlapIt != m_secondaryCursors.end())
+            SecondaryCursor& cur{ m_secondaryCursors[readIdx] };
+            if(mergeWithPrimary && cur.m_offset == m_cursorIndex)
             {
-                if (!m_hasPrimaryYank && overlapIt->m_hasYank)
+                if(!m_hasPrimaryYank && cur.m_hasYank)
                 {
                     m_hasPrimaryYank = true;
-                    m_primaryYankText = std::move(overlapIt->m_yankText);
-                    m_primaryYankLinewise = overlapIt->m_yankLinewise;
+                    m_primaryYankText = std::move(cur.m_yankText);
+                    m_primaryYankLinewise = cur.m_yankLinewise;
                 }
-                m_secondaryCursors.erase(overlapIt);
-            }
-        }
 
-        if (m_secondaryCursors.size() != beforeCount)
+                continue;
+            }
+
+            if(writeIdx > 0ULL && m_secondaryCursors[writeIdx - 1ULL].m_offset == cur.m_offset)
+            {
+                continue;
+            }
+
+            if(writeIdx != readIdx)
+            {
+                m_secondaryCursors[writeIdx] = std::move(cur);
+            }
+
+            ++writeIdx;
+        }
+        m_secondaryCursors.resize(writeIdx);
+
+        if(m_secondaryCursors.size() != beforeCount)
         {
             invalidateCursorUndoBatches();
         }
     }
 
-    void Window::snapToFirstCursor() noexcept
+    void Window::snapToFirstCursor(const Buffer& doc) noexcept
     {
-        normalizeCursors(false);
-        if (!m_secondaryCursors.empty())
+        normalizeCursors(doc, false);
+        if(!m_secondaryCursors.empty())
         {
             SecondaryCursor first{ std::move(m_secondaryCursors.front()) };
             m_secondaryCursors.erase(m_secondaryCursors.begin());
@@ -239,33 +288,37 @@ namespace rogue
             m_preferredColumn = first.m_preferredColumn;
             m_hasPrimaryYank = first.m_hasYank;
             m_primaryYankText = std::move(first.m_yankText);
+
             m_primaryYankLinewise = first.m_yankLinewise;
             m_visualAnchor = first.m_visualAnchor;
         }
-        centerScrollOffset(m_cursorIndex);
+
+        centerScrollOffset(doc, m_cursorIndex);
     }
 
-    void Window::enterVisualMode(const bool linewise) noexcept
+    void Window::beginSelection(const Buffer& doc, const bool linewise) noexcept
     {
-        normalizeCursors(true);
-        m_isVisualMode = true;
-        m_isVisualLineMode = linewise;
+        normalizeCursors(doc, true);
+        m_selectionActive = true;
+        m_selectionLinewise = linewise;
         m_visualAnchor = m_cursorIndex;
+
         for (SecondaryCursor& c : m_secondaryCursors)
         {
             c.m_visualAnchor = c.m_offset;
         }
     }
 
-    void Window::exitVisualMode() noexcept
+    void Window::clearSelection() noexcept
     {
-        m_isVisualMode = false;
-        m_isVisualLineMode = false;
+        m_selectionActive = false;
+        m_selectionLinewise = false;
     }
 
-    void Window::swapVisualAnchors() noexcept
+    void Window::swapSelectionAnchors() noexcept
     {
-        if (!m_isVisualMode) return;
+        if(!m_selectionActive) return;
+
         std::swap(m_cursorIndex, m_visualAnchor);
         for (SecondaryCursor& c : m_secondaryCursors)
         {
@@ -274,66 +327,37 @@ namespace rogue
     }
 
     VisualRange Window::computeVisualRange(
+        const Buffer& doc,
         const size_t anchor,
         const size_t cursor,
         const bool linewise) const noexcept
     {
-        if (!m_document) return VisualRange{ 0ULL, 0ULL };
-        const auto& data = m_document->m_data;
+        const GapBuffer& data{ doc.m_data };
         const size_t totalBytes{ data.logicalSize() };
-        if (totalBytes == 0ULL) return VisualRange{ 0ULL, 0ULL };
+        if(totalBytes == 0ULL) return VisualRange{ 0ULL, 0ULL };
 
-        const size_t clampedAnchor{ clampCodepointOffset(*m_document, anchor) };
-        const size_t clampedCursor{ clampCodepointOffset(*m_document, cursor) };
+        const size_t clampedAnchor{ clampCodepointOffset(doc, anchor) };
+        const size_t clampedCursor{ clampCodepointOffset(doc, cursor) };
         const size_t lo{ std::min(clampedAnchor, clampedCursor) };
         const size_t hi{ std::max(clampedAnchor, clampedCursor) };
 
-        if (linewise)
+        if(linewise)
         {
             size_t begin{ lo };
-            while (begin > 0ULL && data[begin - 1ULL] != '\n')
-            {
-                --begin;
-            }
+            while(begin > 0ULL && data[begin - 1ULL] != '\n') --begin;
 
             size_t end{ hi };
-            while (end < totalBytes && data[end] != '\n')
-            {
-                ++end;
-            }
-            if (end < totalBytes && data[end] == '\n')
-            {
-                ++end;
-            }
+            while(end < totalBytes && data[end] != '\n') ++end;
+            if(end < totalBytes && data[end] == '\n') ++end;
+
             return VisualRange{ begin, end };
         }
 
-        if (hi >= totalBytes)
-        {
-            return VisualRange{ lo, totalBytes };
-        }
+        if(hi >= totalBytes) return VisualRange{ lo, totalBytes };
 
         const size_t nextCp{ data.nextCodepointOffset(hi) };
         const size_t end{ (nextCp > hi) ? nextCp : std::min(hi + 1UL, totalBytes) };
         return VisualRange{ lo, end };
-    }
-
-    bool Window::isOffsetVisuallySelected(const size_t byteOffset) const noexcept
-    {
-        if (!m_isVisualMode || !m_document) return false;
-
-        if (computeVisualRange(m_visualAnchor, m_cursorIndex, m_isVisualLineMode).contains(byteOffset))
-        {
-            return true;
-        }
-        for (const SecondaryCursor& c : m_secondaryCursors)
-        {
-            if (computeVisualRange(c.m_visualAnchor, c.m_offset, m_isVisualLineMode).contains(byteOffset))
-            {
-                return true;
-            }
-        }
-        return false;
     }
 
     void Window::invalidateCursorUndoBatches() noexcept
@@ -344,14 +368,16 @@ namespace rogue
 
     void Window::recordUndoBatch(const uint32_t editCount)
     {
-        if (editCount == 0U) return;
+        if(editCount == 0U) return;
+
         m_undoBatchSizes.push_back(editCount);
         m_redoBatchSizes.clear();
     }
 
     uint32_t Window::consumeUndoBatchSize() noexcept
     {
-        if (m_undoBatchSizes.empty()) return 1U;
+        if(m_undoBatchSizes.empty()) return 1U;
+
         const uint32_t count{ m_undoBatchSizes.back() };
         m_undoBatchSizes.pop_back();
         return (count == 0U) ? 1U : count;
@@ -359,12 +385,13 @@ namespace rogue
 
     void Window::pushRedoBatch(const uint32_t editCount)
     {
-        if (editCount > 0U) m_redoBatchSizes.push_back(editCount);
+        if(editCount > 0U) m_redoBatchSizes.push_back(editCount);
     }
 
     uint32_t Window::consumeRedoBatchSize() noexcept
     {
-        if (m_redoBatchSizes.empty()) return 1U;
+        if(m_redoBatchSizes.empty()) return 1U;
+
         const uint32_t count{ m_redoBatchSizes.back() };
         m_redoBatchSizes.pop_back();
         return (count == 0U) ? 1U : count;
@@ -372,202 +399,218 @@ namespace rogue
 
     void Window::pushUndoBatchFromRedo(const uint32_t editCount)
     {
-        if (editCount > 0U) m_undoBatchSizes.push_back(editCount);
+        if(editCount > 0U) m_undoBatchSizes.push_back(editCount);
     }
 
-    void Window::setDocument(Buffer& newDocument) noexcept
+    void Window::getCursorVisualPosition(
+        const Buffer& doc,
+        const size_t cursorByteOffset,
+        uint32_t& outVisualRow,
+        uint32_t& outVisualColumn) const noexcept
     {
-        if (m_document == &newDocument)
+        outVisualRow = 0U;
+        outVisualColumn = 0U;
+
+        const GapBuffer& data{ doc.m_data };
+        const size_t totalBytes{ data.logicalSize() };
+        const size_t clampedCursor{ std::min(cursorByteOffset, totalBytes) };
+        const uint32_t usableWidth{ getTextWidth() };
+
+        uint32_t visualRow{ 0U };
+        uint32_t rowWidth{ 0U };
+        size_t byteOffset{ 0ULL };
+
+        while(byteOffset < clampedCursor)
         {
-            normalizeCursors(!m_isMultiCursorMode);
-            newDocument.m_data.moveCursor(m_cursorIndex);
-            return;
-        }
+            size_t nextOffset{ byteOffset };
+            const char32_t cp{ data.codepointAt(byteOffset, &nextOffset) };
+            const size_t step{ (nextOffset > byteOffset) ? nextOffset : (byteOffset + 1ULL) };
 
-        if (m_document)
-        {
-            const size_t oldTotal{ m_document->m_data.logicalSize() };
-            m_document->m_savedCursorOffset = std::min(m_cursorIndex, oldTotal);
-            m_document->m_savedScrollOffset = m_scrollOffset;
-            m_document->m_savedPreferredColumn = m_preferredColumn;
-        }
-
-        clearSecondaryCursors();
-        invalidateCursorUndoBatches();
-        m_isMultiCursorMode = false;
-        exitVisualMode();
-        m_document = &newDocument;
-
-        m_cursorIndex = clampCodepointOffset(newDocument, newDocument.m_savedCursorOffset);
-        m_visualAnchor = m_cursorIndex;
-        m_scrollOffset = newDocument.m_savedScrollOffset;
-        m_preferredColumn = newDocument.m_savedPreferredColumn;
-        newDocument.m_data.moveCursor(m_cursorIndex);
-    }
-
-    void Window::setBounds(const uint32_t x, const uint32_t y, const uint32_t width, const uint32_t height, const uint32_t zIndex)
-    {
-        m_x = x;
-        m_y = y;
-        m_width = width;
-        m_height = height;
-        m_depth = zIndex;
-        m_back.resize(static_cast<size_t>(m_width) * static_cast<size_t>(m_height));
-    }
-
-    void Window::clearHeaderRow(const uint32_t headerForeground, const uint32_t headerBackground)
-    {
-        if (m_width == 0U) return;
-
-        std::fill(m_back.m_codepoints.begin(), m_back.m_codepoints.begin() + m_width, U' ');
-        std::fill(m_back.m_foreground.begin(), m_back.m_foreground.begin() + m_width, headerForeground);
-        std::fill(m_back.m_background.begin(), m_back.m_background.begin() + m_width, headerBackground);
-
-        const size_t endWordIndex{ (static_cast<size_t>(m_width) + 63ULL) / 64ULL };
-
-        for (size_t wordIndex{ 0ULL }; wordIndex < endWordIndex; ++wordIndex)
-        {
-            uint64_t preservationMask{ 0ULL };
-            if (wordIndex == endWordIndex - 1ULL)
+            if(cp == U'\n')
             {
-                const uint64_t endBit{ m_width % 64U };
-                if (endBit != 0ULL)
-                {
-                    preservationMask |= ~((1ULL << endBit) - 1ULL);
-                }
-            }
-            m_back.m_bold[wordIndex] &= preservationMask;
-            m_back.m_italic[wordIndex] &= preservationMask;
-            m_back.m_underline[wordIndex] &= preservationMask;
-        }
-    }
-
-    std::string Window::resolveDisplayPath() const
-    {
-        if (m_document->m_filePath.empty()) return "[No Name]";
-
-        const std::filesystem::path fullPath{ m_document->m_filePath };
-        std::string relativePath{ fullPath.lexically_normal().generic_string() };
-        while (relativePath.starts_with("./"))
-        {
-            relativePath.erase(0ULL, 2ULL);
-        }
-
-        if (!fullPath.is_relative() || m_document->m_filePath.starts_with(".."))
-        {
-            std::error_code errorCode{};
-            const std::filesystem::path currentDirectory{ std::filesystem::current_path(errorCode) };
-            bool isResolved{ false };
-
-            if (!errorCode)
-            {
-                const auto relativeToCurrent{ std::filesystem::relative(fullPath, currentDirectory, errorCode) };
-                if (!errorCode && !relativeToCurrent.empty() && !relativeToCurrent.string().starts_with(".."))
-                {
-                    relativePath = relativeToCurrent.string();
-                    isResolved = true;
-                }
+                ++visualRow;
+                rowWidth = 0U;
+                byteOffset = step;
+                continue;
             }
 
-            if (!isResolved)
+            if(cp == U'\r')
             {
-                const char* homeEnvironmentVariable{ std::getenv("HOME") };
-                if (!homeEnvironmentVariable) homeEnvironmentVariable = std::getenv("USERPROFILE");
+                byteOffset = step;
+                continue;
+            }
 
-                if (homeEnvironmentVariable && *homeEnvironmentVariable)
+            const uint32_t displayWidth{ computeGlyphDisplayWidth(cp, rowWidth) };
+            if(usableWidth > 0U && (rowWidth + displayWidth) > usableWidth)
+            {
+                ++visualRow;
+                rowWidth = 0U;
+            }
+
+            rowWidth += displayWidth;
+            byteOffset = step;
+        }
+
+        if(usableWidth > 0U)
+        {
+            if(byteOffset < totalBytes)
+            {
+                const char32_t cursorCp{ data.codepointAt(byteOffset, nullptr) };
+                if(cursorCp != U'\n' && cursorCp != U'\r')
                 {
-                    std::error_code homeErrorCode{};
-                    const std::filesystem::path homeDirectory{ homeEnvironmentVariable };
-                    const auto relativeToHome{ std::filesystem::relative(fullPath, homeDirectory, homeErrorCode) };
-                    if (!homeErrorCode && !relativeToHome.empty() && !relativeToHome.string().starts_with(".."))
+                    if(rowWidth + computeGlyphDisplayWidth(cursorCp, rowWidth) > usableWidth)
                     {
-                        relativePath = (relativeToHome == ".") ? "~" : ("~/" + relativeToHome.string());
-                        isResolved = true;
+                        ++visualRow;
+                        rowWidth = 0U;
                     }
                 }
+                else if(rowWidth >= usableWidth)
+                {
+                    ++visualRow;
+                    rowWidth = 0U;
+                }
+            }
+            else if(rowWidth >= usableWidth)
+            {
+                ++visualRow;
+                rowWidth = 0U;
             }
         }
 
-        if (m_document->m_modified)
-        {
-            relativePath += "*";
-        }
-
-        return relativePath;
+        outVisualRow = visualRow;
+        outVisualColumn = rowWidth;
     }
 
-    void Window::computeCursorMetrics(size_t& outCurrentLine, size_t& outTotalLines, size_t& outCurrentColumn, size_t& outTotalColumns) const
+    uint32_t Window::getCursorVisualRow(const Buffer& doc, const size_t cursorByteOffset) const noexcept
+    {
+        if(getTextWidth() == 0U) return 0U;
+
+        uint32_t row{ 0U };
+        uint32_t col{ 0U };
+        getCursorVisualPosition(doc, cursorByteOffset, row, col);
+        return row;
+    }
+
+    void Window::snapScrollOffset(const Buffer& doc, const size_t cursorByteOffset) noexcept
+    {
+        const uint32_t textH{ getTextHeight() };
+        if(textH == 0U) return;
+
+        const uint32_t row{ getCursorVisualRow(doc, cursorByteOffset) };
+        if(row < m_scrollOffset)
+        {
+            m_scrollOffset = row;
+        }
+        else if(row >= m_scrollOffset + textH)
+        {
+            m_scrollOffset = (row - textH) + 1U;
+        }
+    }
+
+    void Window::centerScrollOffset(const Buffer& doc, const size_t cursorByteOffset) noexcept
+    {
+        const uint32_t textH{ getTextHeight() };
+        if(textH == 0U) return;
+
+        const uint32_t row{ getCursorVisualRow(doc, cursorByteOffset) };
+        const uint32_t halfH{ textH / 2U };
+        m_scrollOffset = (row > halfH) ? (row - halfH) : 0U;
+    }
+
+    void Window::computeCursorMetrics(
+        const Buffer& doc,
+        size_t& outCurrentLine,
+        size_t& outTotalLines,
+        size_t& outCurrentColumn,
+        size_t& outTotalColumns) const noexcept
     {
         outCurrentLine = 1ULL;
         outTotalLines = 1ULL;
         outCurrentColumn = 1ULL;
         outTotalColumns = 1ULL;
 
-        const auto& data = m_document->m_data;
+        const GapBuffer& data{ doc.m_data };
         const size_t totalBytes{ data.logicalSize() };
-        const size_t clampedCursorOffset{ std::min(m_cursorIndex, totalBytes) };
-
+        const size_t clampedCursor{ std::min(m_cursorIndex, totalBytes) };
         size_t lineStartOffset{ 0ULL };
 
-        for (size_t index{ 0ULL }; index < totalBytes; ++index)
+        for(size_t i{ 0ULL }; i < totalBytes; ++i)
         {
-            if (data[index] == '\n')
+            if(data[i] == '\n')
             {
-                if (index < clampedCursorOffset)
+                if(i < clampedCursor)
                 {
                     ++outCurrentLine;
-                    lineStartOffset = index + 1ULL;
+                    lineStartOffset = i + 1ULL;
                 }
+
                 ++outTotalLines;
             }
         }
 
         size_t scanOffset{ lineStartOffset };
-        size_t codepointCol{ 1ULL };
-        while (scanOffset < totalBytes && data[scanOffset] != '\n')
+        size_t cpCol{ 1ULL };
+        while(scanOffset < totalBytes && data[scanOffset] != '\n')
         {
-            if (scanOffset == clampedCursorOffset)
+            if(scanOffset == clampedCursor)
             {
-                outCurrentColumn = codepointCol;
+                outCurrentColumn = cpCol;
             }
+
             const size_t nextOffset{ data.nextCodepointOffset(scanOffset) };
             scanOffset = (nextOffset > scanOffset) ? nextOffset : (scanOffset + 1ULL);
-            ++codepointCol;
+            ++cpCol;
         }
 
-        if (clampedCursorOffset >= scanOffset)
+        if(clampedCursor >= scanOffset)
         {
-            outCurrentColumn = codepointCol;
+            outCurrentColumn = cpCol;
         }
-        outTotalColumns = codepointCol;
+
+        outTotalColumns = cpCol;
     }
 
-    uint32_t Window::getCursorLineNumber() const noexcept
+    void Window::clearHeaderRow(const uint32_t headerForeground, const uint32_t headerBackground) noexcept
     {
-        if (!m_document) return 1U;
-        const auto& data = m_document->m_data;
-        const size_t clamped{ std::min(m_cursorIndex, data.logicalSize()) };
-        uint32_t line{ 1U };
-        for (size_t i{ 0ULL }; i < clamped; ++i)
+        if(m_width == 0U) return;
+
+        std::fill(m_back.m_codepoints.begin(), m_back.m_codepoints.begin() + m_width, U' ');
+        std::fill(m_back.m_foreground.begin(), m_back.m_foreground.begin() + m_width, headerForeground);
+        std::fill(m_back.m_background.begin(), m_back.m_background.begin() + m_width, headerBackground);
+
+        const size_t endWordIndex{ (static_cast<size_t>(m_width) + 63ULL) / 64ULL };
+        for(size_t wordIndex{ 0ULL }; wordIndex < endWordIndex; ++wordIndex)
         {
-            if (data[i] == '\n') ++line;
+            uint64_t mask{ 0ULL };
+            if(wordIndex == endWordIndex - 1ULL)
+            {
+                const uint64_t endBit{ m_width % 64U };
+                if(endBit != 0ULL) mask |= ~((1ULL << endBit) - 1ULL);
+            }
+
+            m_back.m_bold[wordIndex] &= mask;
+            m_back.m_italic[wordIndex] &= mask;
+            m_back.m_underline[wordIndex] &= mask;
         }
-        return line;
     }
 
-    uint32_t Window::blitHeaderText(const std::string_view text, const uint32_t startColumn, const uint32_t foregroundColor, const uint32_t backgroundColor)
+    uint32_t Window::blitHeaderText(
+        const std::string_view text,
+        const uint32_t startColumn,
+        const uint32_t foregroundColor,
+        const uint32_t backgroundColor) noexcept
     {
-        uint32_t currentColumn{ startColumn };
+        uint32_t col{ startColumn };
         size_t byteIdx{ 0ULL };
 
-        while (byteIdx < text.size() && currentColumn < m_width)
+        while(byteIdx < text.size() && col < m_width)
         {
             char32_t cp{ U' ' };
             size_t cpBytes{ 1ULL };
             uint32_t cellWidth{ 1U };
 
             const uint8_t b0{ static_cast<uint8_t>(text[byteIdx]) };
-            if (b0 < 0x80U)
+            if(b0 < 0x80U)
             {
                 cp = static_cast<char32_t>(b0);
             }
@@ -575,8 +618,11 @@ namespace rogue
             {
                 utf8proc_int32_t decoded{ 0 };
                 const auto* ptr{ reinterpret_cast<const utf8proc_uint8_t*>(text.data() + byteIdx) };
-                const utf8proc_ssize_t res{ utf8proc_iterate(ptr, static_cast<utf8proc_ssize_t>(text.size() - byteIdx), &decoded) };
-                if (res > 0)
+                const utf8proc_ssize_t res{
+                    utf8proc_iterate(ptr, static_cast<utf8proc_ssize_t>(text.size() - byteIdx), &decoded)
+                };
+
+                if(res > 0)
                 {
                     cp = static_cast<char32_t>(decoded);
                     cpBytes = static_cast<size_t>(res);
@@ -589,238 +635,241 @@ namespace rogue
                 }
             }
 
-            if (cellWidth > 1U && (currentColumn + cellWidth) > m_width)
+            if(cellWidth > 1U && (col + cellWidth) > m_width) break;
+
+            const uint32_t idx{ getLocalIndex(0U, col) };
+            m_back.m_codepoints[idx] = cp;
+            m_back.m_foreground[idx] = foregroundColor;
+            m_back.m_background[idx] = backgroundColor;
+
+            for(uint32_t w{ 1U }; w < cellWidth && (col + w) < m_width; ++w)
             {
-                break;
+                const uint32_t padIdx{ getLocalIndex(0U, col + w) };
+                m_back.m_codepoints[padIdx] = U' ';
+                m_back.m_foreground[padIdx] = foregroundColor;
+                m_back.m_background[padIdx] = backgroundColor;
             }
 
-            const uint32_t index{ getLocalIndex(0U, currentColumn) };
-            m_back.m_codepoints[index] = cp;
-            m_back.m_foreground[index] = foregroundColor;
-            m_back.m_background[index] = backgroundColor;
-
-            for (uint32_t w{ 1U }; w < cellWidth && (currentColumn + w) < m_width; ++w)
-            {
-                const uint32_t padIndex{ getLocalIndex(0U, currentColumn + w) };
-                m_back.m_codepoints[padIndex] = U' ';
-                m_back.m_foreground[padIndex] = foregroundColor;
-                m_back.m_background[padIndex] = backgroundColor;
-            }
-
-            currentColumn += cellWidth;
+            col += cellWidth;
             byteIdx += cpBytes;
         }
-
-        return currentColumn;
+        return col;
     }
 
-    void Window::renderHeader(const bool isActive)
+    void Window::renderHeader(const Buffer& doc, const bool isActive)
     {
-        if (m_width == 0U || m_height == 0U) return;
+        if(m_width == 0U || m_height == 0U) return;
 
-        const uint32_t headerBackground{ isActive ? BAR_BACKGROUND : BACKGROUND };
-        const uint32_t headerForeground{ isActive ? FOREGROUND : GUTTER_FOREGROUND };
+        const uint32_t headerBg{ isActive ? BAR_BACKGROUND : BACKGROUND };
+        const uint32_t headerFg{ isActive ? FOREGROUND : GUTTER_FOREGROUND };
+        clearHeaderRow(headerFg, headerBg);
 
-        clearHeaderRow(headerForeground, headerBackground);
+        size_t curLine{ 1ULL };
+        size_t totLines{ 1ULL };
+        size_t curCol{ 1ULL };
+        size_t totCols{ 1ULL };
 
-        const std::string relativePath{ resolveDisplayPath() };
+        computeCursorMetrics(doc, curLine, totLines, curCol, totCols);
 
-        size_t currentLine{ 1ULL };
-        size_t totalLines{ 1ULL };
-        size_t currentColumn{ 1ULL };
-        size_t totalColumns{ 1ULL };
-        computeCursorMetrics(currentLine, totalLines, currentColumn, totalColumns);
+        std::string leftStr{ doc.m_displayName };
+        if(doc.m_modified) leftStr += "*";
 
-        std::string statusBadges{};
-        if (m_isVisualMode)
+        if(doc.m_isColdEvicted) leftStr += " [COLD]";
+
+        if(m_selectionActive) leftStr += m_selectionLinewise ? " [V-LINE]" : " [VIS]";
+
+        if(m_multiCursorBadge) leftStr += " [MC]";
+
+        if(!m_secondaryCursors.empty())
         {
-            statusBadges += m_isVisualLineMode ? " [V-LINE]" : " [VIS]";
-        }
-        if (m_isMultiCursorMode)
-        {
-            statusBadges += " [MC]";
-        }
-        if (!m_secondaryCursors.empty())
-        {
-            const size_t activeCount{ m_isMultiCursorMode ? m_secondaryCursors.size() : totalCursorCount() };
-            statusBadges += " [" + std::to_string(activeCount) + "x]";
-        }
-        if (m_isRecordingMacro)
-        {
-            statusBadges += " [REC @" + std::to_string(m_recordingSlot) + "]";
+            const size_t activeCount{ m_multiCursorBadge ? m_secondaryCursors.size() : totalCursorCount() };
+            leftStr += " [" + std::to_string(activeCount) + "x]";
         }
 
-        const std::string leftString{ relativePath + statusBadges + " | Line "
-            + std::to_string(currentLine) + ":" + std::to_string(totalLines)
-            + " | Col " + std::to_string(currentColumn) + ":" + std::to_string(totalColumns) };
-
-        char rightBuffer[128]{};
-        if (m_inFunction)
+        if(m_isRecordingMacro)
         {
-            if (m_functionCallDepthInfinite)
+            leftStr += " [REC @" + std::to_string(m_recordingSlot) + "]";
+        }
+
+        leftStr += " | Line " + std::to_string(curLine) + ":" + std::to_string(totLines) +
+                   " | Col " + std::to_string(curCol) + ":" + std::to_string(totCols);
+
+        char rightBuf[128]{};
+        if(m_inFunction)
+        {
+            if(m_functionCallDepthInfinite)
             {
                 std::snprintf(
-                    rightBuffer, sizeof(rightBuffer),
+                    rightBuf,
+                    sizeof(rightBuf),
                     "Dup %.1f%% | Cyc %u | Depth inf",
-                    m_duplicatePercent, m_functionComplexity);
+                    m_duplicatePercent,
+                    m_functionComplexity);
             }
             else
             {
                 std::snprintf(
-                    rightBuffer, sizeof(rightBuffer),
+                    rightBuf,
+                    sizeof(rightBuf),
                     "Dup %.1f%% | Cyc %u | Depth %u",
-                    m_duplicatePercent, m_functionComplexity, m_functionCallDepth);
+                    m_duplicatePercent,
+                    m_functionComplexity,
+                    m_functionCallDepth);
             }
         }
         else
         {
             std::snprintf(
-                rightBuffer, sizeof(rightBuffer),
+                rightBuf,
+                sizeof(rightBuf),
                 "Dup %.1f%% | Cyc %u",
-                m_duplicatePercent, m_cyclomaticComplexity);
-        }
-        const std::string rightString{ rightBuffer };
-
-        const std::string middleString{ m_searchMatchInfo };
-        const uint32_t endLeftColumn{ blitHeaderText(leftString, 0U, isActive ? ACCENT_GREEN : headerForeground, headerBackground) };
-
-        uint32_t startRightColumn{ m_width };
-        if (m_width > rightString.size())
-        {
-            startRightColumn = static_cast<uint32_t>(m_width - rightString.size());
-            blitHeaderText(rightString, startRightColumn, isActive ? ACCENT_YELLOW : headerForeground, headerBackground);
+                m_duplicatePercent,
+                m_cyclomaticComplexity);
         }
 
-        if (!middleString.empty() && m_width > middleString.size())
+        const std::string_view rightStr{ rightBuf };
+
+        const uint32_t endLeftCol{ blitHeaderText(leftStr, 0U, isActive ? ACCENT_GREEN : headerFg, headerBg) };
+        uint32_t startRightCol{ m_width };
+        if(m_width > rightStr.size())
         {
-            uint32_t startMiddleColumn{ static_cast<uint32_t>((m_width - middleString.size()) / 2U) };
+            startRightCol = static_cast<uint32_t>(m_width - rightStr.size());
+            blitHeaderText(rightStr, startRightCol, isActive ? ACCENT_YELLOW : headerFg, headerBg);
+        }
 
-            if (startMiddleColumn < endLeftColumn + 1U)
-            {
-                startMiddleColumn = endLeftColumn + 1U;
-            }
+        if(!m_searchMatchInfo.empty() && m_width > m_searchMatchInfo.size())
+        {
+            uint32_t startMid{ static_cast<uint32_t>((m_width - m_searchMatchInfo.size()) / 2U) };
+            if(startMid < endLeftCol + 1U) startMid = endLeftCol + 1U;
 
-            if (startMiddleColumn + middleString.size() <= startRightColumn)
+            if(startMid + m_searchMatchInfo.size() <= startRightCol)
             {
-                blitHeaderText(middleString, startMiddleColumn, ACCENT_BLUE, headerBackground);
+                blitHeaderText(m_searchMatchInfo, startMid, ACCENT_BLUE, headerBg);
             }
         }
     }
 
-    void Window::clearDocumentBody()
+    void Window::clearDocumentBody() noexcept
     {
         const uint32_t firstRow{ m_showHeader ? 1U : 0U };
-        if (m_height <= firstRow || m_width == 0U) return;
+        if(m_height <= firstRow || m_width == 0U) return;
 
-        const size_t startIndex{ static_cast<size_t>(firstRow) * static_cast<size_t>(m_width) };
-        const size_t endIndex{ static_cast<size_t>(m_width) * static_cast<size_t>(m_height) };
+        const size_t startIdx{ static_cast<size_t>(firstRow) * static_cast<size_t>(m_width) };
+        const size_t endIdx{ static_cast<size_t>(m_width) * static_cast<size_t>(m_height) };
 
-        std::fill(m_back.m_codepoints.begin() + startIndex, m_back.m_codepoints.begin() + endIndex, U' ');
-        std::fill(m_back.m_foreground.begin() + startIndex, m_back.m_foreground.begin() + endIndex, FOREGROUND);
-        std::fill(m_back.m_background.begin() + startIndex, m_back.m_background.begin() + endIndex, BACKGROUND);
+        std::fill(m_back.m_codepoints.begin() + startIdx, m_back.m_codepoints.begin() + endIdx, U' ');
+        std::fill(m_back.m_foreground.begin() + startIdx, m_back.m_foreground.begin() + endIdx, FOREGROUND);
+        std::fill(m_back.m_background.begin() + startIdx, m_back.m_background.begin() + endIdx, BACKGROUND);
 
-        const size_t startWordIndex{ startIndex / 64ULL };
-        const size_t endWordIndex{ (endIndex + 63ULL) / 64ULL };
+        const size_t startWord{ startIdx / 64ULL };
+        const size_t endWord{ (endIdx + 63ULL) / 64ULL };
 
-        for (size_t wordIndex{ startWordIndex }; wordIndex < endWordIndex; ++wordIndex)
+        for(size_t w{ startWord }; w < endWord; ++w)
         {
-            uint64_t preservationMask{ 0ULL };
-
-            if (wordIndex == startWordIndex)
+            uint64_t mask{ 0ULL };
+            if(w == startWord && (startIdx % 64ULL) != 0ULL)
             {
-                const uint64_t startBit{ startIndex % 64ULL };
-                if (startBit != 0ULL)
-                {
-                    preservationMask |= ((1ULL << startBit) - 1ULL);
-                }
+                mask |= ((1ULL << (startIdx % 64ULL)) - 1ULL);
             }
 
-            if (wordIndex == endWordIndex - 1ULL)
+            if(w == endWord - 1ULL && (endIdx % 64ULL) != 0ULL)
             {
-                const uint64_t endBit{ endIndex % 64ULL };
-                if (endBit != 0ULL)
-                {
-                    preservationMask |= ~((1ULL << endBit) - 1ULL);
-                }
+                mask |= ~((1ULL << (endIdx % 64ULL)) - 1ULL);
             }
 
-            m_back.m_bold[wordIndex] &= preservationMask;
-            m_back.m_italic[wordIndex] &= preservationMask;
-            m_back.m_underline[wordIndex] &= preservationMask;
+            m_back.m_bold[w] &= mask;
+            m_back.m_italic[w] &= mask;
+            m_back.m_underline[w] &= mask;
         }
     }
 
-    void Window::renderEmptyDocument()
+    void Window::renderEmptyDocument(const bool isLineOneTagged, const bool drawCursor) noexcept
     {
         const uint32_t firstRow{ m_showHeader ? 1U : 0U };
-        if (m_height <= firstRow) return;
+        if(m_height <= firstRow) return;
 
-        if (m_gutterWidth > 1U)
+        if(isLineOneTagged)
         {
-            const std::string lineString{ "1" };
-            const uint32_t paddingCount{ (m_gutterWidth > lineString.size() + 1U) ? static_cast<uint32_t>(m_gutterWidth - lineString.size() - 1U) : 0U };
-
-            for (size_t index{ 0ULL }; index < lineString.size() && (paddingCount + index) < m_gutterWidth; ++index)
+            for(uint32_t c{ m_gutterWidth }; c < m_width; ++c)
             {
-                const uint32_t gutterIndex{ getLocalIndex(firstRow, paddingCount + static_cast<uint32_t>(index)) };
-                m_back.m_codepoints[gutterIndex] = static_cast<char32_t>(lineString[index]);
-                m_back.m_foreground[gutterIndex] = GUTTER_FOREGROUND;
+                m_back.m_background[getLocalIndex(firstRow, c)] = TAG_BACKGROUND;
             }
         }
 
-        renderPhantomCursor(firstRow, 0U, false);
-    }
-
-    void Window::renderLineNumber(const uint32_t screenRow, const size_t currentLineNumber, const bool isContinuation)
-    {
-        if (m_gutterWidth <= 1U || isContinuation) return;
-
-        const std::string lineString{ std::to_string(currentLineNumber) };
-        const uint32_t paddingCount{ (m_gutterWidth > lineString.size() + 1U) ? static_cast<uint32_t>(m_gutterWidth - lineString.size() - 1U) : 0U };
-
-        for (size_t index{ 0ULL }; index < lineString.size() && (paddingCount + index) < m_gutterWidth; ++index)
+        renderLineNumber(firstRow, 1ULL, false);
+        if(drawCursor)
         {
-            const uint32_t gutterIndex{ getLocalIndex(screenRow, paddingCount + static_cast<uint32_t>(index)) };
-            m_back.m_codepoints[gutterIndex] = static_cast<char32_t>(lineString[index]);
-            m_back.m_foreground[gutterIndex] = GUTTER_FOREGROUND;
+            renderPhantomCursor(firstRow, 0U, false);
         }
     }
 
-    void Window::renderPhantomCursor(const uint32_t screenRow, const uint32_t visualColumn, const bool isSecondary)
+    void Window::renderLineNumber(
+        const uint32_t screenRow,
+        const size_t currentLineNumber,
+        const bool isContinuation) noexcept
     {
-        if (m_gutterWidth + visualColumn < m_width)
+    	if(screenRow >= m_height) return;
+
+        if(m_gutterWidth <= 1U || isContinuation) return;
+
+        char digits[24]{};
+        const int len{ std::snprintf(digits, sizeof(digits), "%zu", currentLineNumber) };
+        if(len <= 0) return;
+
+        const uint32_t uLen{ static_cast<uint32_t>(len) };
+        const uint32_t pad{ (m_gutterWidth > uLen + 1U) ? (m_gutterWidth - uLen - 1U) : 0U };
+
+        for(uint32_t i{ 0U }; i < uLen && (pad + i) < m_gutterWidth; ++i)
         {
-            const uint32_t cursorIndex{ getLocalIndex(screenRow, m_gutterWidth + visualColumn) };
-            m_back.m_codepoints[cursorIndex] = U' ';
-            m_back.m_foreground[cursorIndex] = BACKGROUND;
-            m_back.m_background[cursorIndex] = isSecondary ? ACCENT_BLUE : FOREGROUND;
+            const uint32_t gutterIdx{ getLocalIndex(screenRow, pad + i) };
+            m_back.m_codepoints[gutterIdx] = static_cast<char32_t>(digits[i]);
+            m_back.m_foreground[gutterIdx] = GUTTER_FOREGROUND;
         }
     }
 
-    size_t Window::advanceToScrollOffset(const size_t scrollOffset, size_t& outCurrentLineNumber, bool& outIsContinuation) const
+    void Window::renderPhantomCursor(
+        const uint32_t screenRow,
+        const uint32_t visualColumn,
+        const bool isSecondary) noexcept
     {
-        const auto& data = m_document->m_data;
+    	if(screenRow >= m_height) return;
+
+        if(m_gutterWidth + visualColumn < m_width)
+        {
+            const uint32_t idx{ getLocalIndex(screenRow, m_gutterWidth + visualColumn) };
+            m_back.m_codepoints[idx] = U' ';
+            m_back.m_foreground[idx] = BACKGROUND;
+            m_back.m_background[idx] = isSecondary ? ACCENT_BLUE : FOREGROUND;
+        }
+    }
+
+    size_t Window::advanceToScrollOffset(
+        const Buffer& doc,
+        const size_t scrollRows,
+        size_t& outCurrentLineNumber,
+        bool& outIsContinuation) const noexcept
+    {
+        const GapBuffer& data{ doc.m_data };
         const size_t totalBytes{ data.logicalSize() };
         const uint32_t usableWidth{ getTextWidth() };
+
+        outCurrentLineNumber = 1ULL;
+        outIsContinuation = false;
+        if(usableWidth == 0U) return 0ULL;
 
         size_t byteOffset{ 0ULL };
         size_t skippedRows{ 0ULL };
 
-        outCurrentLineNumber = 1ULL;
-        outIsContinuation = false;
-
-        if (usableWidth == 0U) return 0ULL;
-
-        while (byteOffset < totalBytes && skippedRows < scrollOffset)
+        while(byteOffset < totalBytes && skippedRows < scrollRows)
         {
             uint32_t rowWidth{ 0U };
-            while (byteOffset < totalBytes)
+            while(byteOffset < totalBytes)
             {
                 size_t nextOffset{ byteOffset };
-                const char32_t codepoint{ data.codepointAt(byteOffset, &nextOffset) };
+                const char32_t cp{ data.codepointAt(byteOffset, &nextOffset) };
                 const size_t step{ (nextOffset > byteOffset) ? nextOffset : (byteOffset + 1ULL) };
 
-                if (codepoint == U'\n')
+                if(cp == U'\n')
                 {
                     byteOffset = step;
                     ++outCurrentLineNumber;
@@ -828,15 +877,14 @@ namespace rogue
                     break;
                 }
 
-                if (codepoint == U'\r')
+                if(cp == U'\r')
                 {
                     byteOffset = step;
                     continue;
                 }
 
-                const uint32_t displayWidth{ computeGlyphDisplayWidth(codepoint, rowWidth) };
-
-                if (rowWidth + displayWidth > usableWidth)
+                const uint32_t displayWidth{ computeGlyphDisplayWidth(cp, rowWidth) };
+                if(rowWidth + displayWidth > usableWidth)
                 {
                     outIsContinuation = true;
                     break;
@@ -847,244 +895,107 @@ namespace rogue
             }
             ++skippedRows;
         }
-
         return byteOffset;
     }
 
-    void Window::getCursorVisualPosition(
-        const size_t cursorByteOffset,
-        uint32_t& outVisualRow,
-        uint32_t& outVisualColumn) const
+    void Window::render(const Buffer& doc, const bool isActive, const bool drawCursor)
     {
-        outVisualRow = 0U;
-        outVisualColumn = 0U;
-        if (!m_document) return;
-
-        const auto& data = m_document->m_data;
-        const size_t totalBytes{ data.logicalSize() };
-        const size_t clampedCursorOffset{ std::min(cursorByteOffset, totalBytes) };
-        const uint32_t usableWidth{ getTextWidth() };
-
-        uint32_t visualRow{ 0U };
-        uint32_t rowWidth{ 0U };
-        size_t byteOffset{ 0ULL };
-
-        while (byteOffset < clampedCursorOffset)
-        {
-            size_t nextOffset{ byteOffset };
-            const char32_t codepoint{ data.codepointAt(byteOffset, &nextOffset) };
-            const size_t step{ (nextOffset > byteOffset) ? nextOffset : (byteOffset + 1ULL) };
-
-            if (codepoint == U'\n')
-            {
-                ++visualRow;
-                rowWidth = 0U;
-                byteOffset = step;
-                continue;
-            }
-
-            if (codepoint == U'\r')
-            {
-                byteOffset = step;
-                continue;
-            }
-
-            const uint32_t displayWidth{ computeGlyphDisplayWidth(codepoint, rowWidth) };
-
-            if (usableWidth > 0U && (rowWidth + displayWidth) > usableWidth)
-            {
-                ++visualRow;
-                rowWidth = 0U;
-            }
-            rowWidth += displayWidth;
-            byteOffset = step;
-        }
-
-        if (usableWidth > 0U)
-        {
-            if (byteOffset < totalBytes)
-            {
-                const char32_t cursorCp{ data.codepointAt(byteOffset, nullptr) };
-                if (cursorCp != U'\n' && cursorCp != U'\r')
-                {
-                    const uint32_t cursorWidth{ computeGlyphDisplayWidth(cursorCp, rowWidth) };
-                    if (rowWidth + cursorWidth > usableWidth)
-                    {
-                        ++visualRow;
-                        rowWidth = 0U;
-                    }
-                }
-                else if (rowWidth >= usableWidth)
-                {
-                    ++visualRow;
-                    rowWidth = 0U;
-                }
-            }
-            else if (rowWidth >= usableWidth)
-            {
-                ++visualRow;
-                rowWidth = 0U;
-            }
-        }
-
-        outVisualRow = visualRow;
-        outVisualColumn = rowWidth;
-    }
-
-    uint32_t Window::getCursorVisualRow(const size_t cursorByteOffset) const
-    {
-        if (getTextWidth() == 0U) return 0U;
-        uint32_t visualRow{ 0U };
-        uint32_t visualColumn{ 0U };
-        getCursorVisualPosition(cursorByteOffset, visualRow, visualColumn);
-        return visualRow;
-    }
-
-    void Window::snapScrollOffset(const size_t cursorByteOffset) noexcept
-    {
-        const uint32_t textH{ getTextHeight() };
-        if (textH == 0U) return;
-
-        const uint32_t row{ getCursorVisualRow(cursorByteOffset) };
-        if (row < m_scrollOffset)
-        {
-            m_scrollOffset = row;
-        }
-        else if (row >= m_scrollOffset + textH)
-        {
-            m_scrollOffset = (row - textH) + 1U;
-        }
-    }
-
-    void Window::centerScrollOffset(const size_t cursorByteOffset) noexcept
-    {
-        const uint32_t textH{ getTextHeight() };
-        if (textH == 0U) return;
-
-        const uint32_t row{ getCursorVisualRow(cursorByteOffset) };
-        const uint32_t halfH{ textH / 2U };
-        m_scrollOffset = (row > halfH) ? (row - halfH) : 0U;
-    }
-
-    void Window::render(const size_t scrollOffset, const size_t cursorByteOffset, const bool isActive)
-    {
-        if (m_width == 0U || m_height == 0U) return;
-
-        const bool drawCursor{ cursorByteOffset != static_cast<size_t>(-1) };
-        m_scrollOffset = static_cast<uint32_t>(scrollOffset);
-        if (drawCursor)
-        {
-            m_cursorIndex = cursorByteOffset;
-        }
+        if(m_width == 0U || m_height == 0U) return;
 
         const uint32_t firstBodyRow{ m_showHeader ? 1U : 0U };
-        if (m_showHeader)
+        if(m_showHeader)
         {
-            renderHeader(isActive);
+            renderHeader(doc, isActive);
         }
 
-        if (m_height <= firstBodyRow) return;
+        if(m_height <= firstBodyRow) return;
+
         clearDocumentBody();
 
-        const auto& data = m_document->m_data;
+        const GapBuffer& data{ doc.m_data };
         const size_t totalBytes{ data.logicalSize() };
         const uint32_t textHeight{ getTextHeight() };
         const uint32_t usableWidth{ getTextWidth() };
 
-        if (totalBytes == 0ULL)
+        if(totalBytes == 0ULL)
         {
-            if (m_document->isLineTagged(1U))
-            {
-                for (uint32_t c{ m_gutterWidth }; c < m_width; ++c)
-                {
-                    m_back.m_background[getLocalIndex(firstBodyRow, c)] = TAG_BACKGROUND;
-                }
-            }
-            if (drawCursor)
-            {
-                renderEmptyDocument();
-            }
+            renderEmptyDocument(doc.isLineTagged(1U), drawCursor);
             return;
         }
 
-        if (usableWidth == 0U) return;
+        if(usableWidth == 0U) return;
 
         std::vector<VisualRange> visualRanges{};
-        if (m_isVisualMode && drawCursor)
+        if(m_selectionActive && drawCursor)
         {
             visualRanges.reserve(1ULL + m_secondaryCursors.size());
-            visualRanges.push_back(computeVisualRange(m_visualAnchor, cursorByteOffset, m_isVisualLineMode));
+            visualRanges.push_back(computeVisualRange(doc, m_visualAnchor, m_cursorIndex, m_selectionLinewise));
             for (const SecondaryCursor& sc : m_secondaryCursors)
             {
-                visualRanges.push_back(computeVisualRange(sc.m_visualAnchor, sc.m_offset, m_isVisualLineMode));
+                visualRanges.push_back(computeVisualRange(doc, sc.m_visualAnchor, sc.m_offset, m_selectionLinewise));
             }
         }
 
         size_t currentLineNumber{ 1ULL };
         bool isContinuation{ false };
-        size_t byteOffset{ advanceToScrollOffset(scrollOffset, currentLineNumber, isContinuation) };
+        size_t byteOffset{ advanceToScrollOffset(doc, m_scrollOffset, currentLineNumber, isContinuation) };
 
-        const bool hasTrailingNewline{ totalBytes > 0ULL && data[totalBytes - 1ULL] == '\n' };
+        const bool hasTrailingNewline{ data[totalBytes - 1ULL] == '\n' };
         bool trailingLineRendered{ false };
 
-        for (uint32_t displayRow{ 0U }; displayRow < textHeight; ++displayRow)
+        for(uint32_t displayRow{ 0U }; displayRow < textHeight; ++displayRow)
         {
             const uint32_t screenRow{ firstBodyRow + displayRow };
             renderLineNumber(screenRow, currentLineNumber, isContinuation);
 
-            const bool isTaggedRow{ m_document->isLineTagged(static_cast<uint32_t>(currentLineNumber)) };
-            if (isTaggedRow)
-            {
-                for (uint32_t c{ m_gutterWidth }; c < m_width; ++c)
-                {
-                    m_back.m_background[getLocalIndex(screenRow, c)] = TAG_BACKGROUND;
-                }
-            }
-
+            const bool isTaggedRow{ doc.isLineTagged(static_cast<uint32_t>(currentLineNumber)) };
             const bool isVisualLineRow{
-                m_isVisualMode && m_isVisualLineMode &&
-                byteOffset < totalBytes && offsetInRanges(visualRanges, byteOffset)
+                m_selectionActive && m_selectionLinewise &&
+                byteOffset < totalBytes && isOffsetInVisualRanges(visualRanges, byteOffset)
             };
-            if (isVisualLineRow)
+
+            if(isTaggedRow || isVisualLineRow)
             {
-                for (uint32_t c{ m_gutterWidth }; c < m_width; ++c)
+                const uint32_t rowBg{ isVisualLineRow ? BAR_BACKGROUND : TAG_BACKGROUND };
+                for(uint32_t c{ m_gutterWidth }; c < m_width; ++c)
                 {
-                    m_back.m_background[getLocalIndex(screenRow, c)] = BAR_BACKGROUND;
+                    m_back.m_background[getLocalIndex(screenRow, c)] = rowBg;
                 }
             }
 
             uint32_t visualColumn{ 0U };
             bool rowFilled{ false };
 
-            while (byteOffset < totalBytes)
+            while(byteOffset < totalBytes)
             {
                 const size_t charByteOffset{ byteOffset };
                 size_t nextOffset{ byteOffset };
-                const char32_t codepoint{ data.codepointAt(byteOffset, &nextOffset) };
+                const char32_t cp{ data.codepointAt(byteOffset, &nextOffset) };
                 const size_t step{ (nextOffset > byteOffset) ? nextOffset : (byteOffset + 1ULL) };
 
-                if (codepoint == U'\n')
+                if(cp == U'\n')
                 {
-                    const bool hasCursorOnNewline{
-                        drawCursor &&
-                        (charByteOffset == cursorByteOffset || hasSecondaryCursorAt(charByteOffset))
+                    const bool hasCursorHere{
+                        drawCursor && (charByteOffset == m_cursorIndex || hasSecondaryCursorAt(charByteOffset))
                     };
-                    if (hasCursorOnNewline && visualColumn >= usableWidth)
+                    if(hasCursorHere && visualColumn >= usableWidth)
                     {
                         isContinuation = true;
                         rowFilled = true;
                         break;
                     }
 
-                    if (drawCursor && charByteOffset == cursorByteOffset)
+                    if(drawCursor && charByteOffset == m_cursorIndex)
                     {
                         renderPhantomCursor(screenRow, visualColumn, false);
                     }
-                    else if (drawCursor && hasSecondaryCursorAt(charByteOffset))
+                    else if(drawCursor && hasSecondaryCursorAt(charByteOffset))
                     {
                         renderPhantomCursor(screenRow, visualColumn, true);
                     }
-                    else if (m_isVisualMode && offsetInRanges(visualRanges, charByteOffset) && (m_gutterWidth + visualColumn) < m_width)
+                    else if(m_selectionActive
+                        && isOffsetInVisualRanges(visualRanges, charByteOffset)
+                        && (m_gutterWidth + visualColumn) < m_width)
                     {
                         m_back.m_background[getLocalIndex(screenRow, m_gutterWidth + visualColumn)] = BAR_BACKGROUND;
                     }
@@ -1093,102 +1004,103 @@ namespace rogue
                     ++currentLineNumber;
                     isContinuation = false;
                     rowFilled = true;
+
                     break;
                 }
 
-                if (codepoint == U'\r')
+                if(cp == U'\r')
                 {
                     byteOffset = step;
                     continue;
                 }
 
-                const uint32_t displayWidth{ computeGlyphDisplayWidth(codepoint, visualColumn) };
-
-                if (visualColumn + displayWidth > usableWidth)
+                const uint32_t displayWidth{ computeGlyphDisplayWidth(cp, visualColumn) };
+                if(visualColumn + displayWidth > usableWidth)
                 {
                     isContinuation = true;
                     rowFilled = true;
                     break;
                 }
 
-                const bool isPrimaryHere{ drawCursor && charByteOffset == cursorByteOffset };
+                const bool isPrimaryHere{ drawCursor && charByteOffset == m_cursorIndex };
                 const bool isSecondaryHere{ drawCursor && !isPrimaryHere && hasSecondaryCursorAt(charByteOffset) };
-                const bool isVisuallySelected{ m_isVisualMode && offsetInRanges(visualRanges, charByteOffset) };
-                const uint32_t baseFg{ m_document->getForeground(static_cast<uint32_t>(charByteOffset)) };
-                const uint32_t baseBg{ m_document->getBackground(static_cast<uint32_t>(charByteOffset)) };
-                const bool isBold{ m_document->isBold(static_cast<uint32_t>(charByteOffset)) };
-                const bool isItalic{ m_document->isItalic(static_cast<uint32_t>(charByteOffset)) };
-                const bool isUnderline{ m_document->isUnderline(static_cast<uint32_t>(charByteOffset)) };
+                const bool isSelected{ m_selectionActive && isOffsetInVisualRanges(visualRanges, charByteOffset) };
+                const uint32_t u32Off{ static_cast<uint32_t>(charByteOffset) };
+
+                const uint32_t baseFg{ doc.getForeground(u32Off) };
+                const uint32_t baseBg{ doc.getBackground(u32Off) };
+                const bool isBold{ doc.isBold(u32Off) };
+                const bool isItalic{ doc.isItalic(u32Off) };
+
+                const bool isUnderline{ doc.isUnderline(u32Off) };
 
                 uint32_t resolvedBg{ (baseBg != BACKGROUND) ? baseBg : (isTaggedRow ? TAG_BACKGROUND : BACKGROUND) };
-                if (isVisuallySelected)
-                {
-                    resolvedBg = BAR_BACKGROUND;
-                }
+                if(isSelected) resolvedBg = BAR_BACKGROUND;
 
-                const char32_t renderCp{ (codepoint == U'\t') ? U' ' : sanitizeDisplayCodepoint(codepoint) };
-                for (uint32_t w{ 0U }; w < displayWidth; ++w)
+                const char32_t renderCp{ (cp == U'\t') ? U' ' : sanitizeDisplayCodepoint(cp) };
+                for(uint32_t w{ 0U }; w < displayWidth; ++w)
                 {
-                    const uint32_t textColumn{ m_gutterWidth + visualColumn + w };
-                    if (textColumn < m_width)
+                    const uint32_t textCol{ m_gutterWidth + visualColumn + w };
+                    if(textCol >= m_width) continue;
+
+                    const uint32_t cellIdx{ getLocalIndex(screenRow, textCol) };
+                    m_back.m_codepoints[cellIdx] = (w > 0U) ? U' ' : renderCp;
+
+                    const bool paintCursor{ (cp != U'\t' || w == 0U) };
+                    if(isPrimaryHere && paintCursor)
                     {
-                        const uint32_t cellIndex{ getLocalIndex(screenRow, textColumn) };
-                        m_back.m_codepoints[cellIndex] = (w > 0U) ? U' ' : renderCp;
-
-                        const bool drawCursorCell{ (codepoint != U'\t' || w == 0U) };
-                        if (isPrimaryHere && drawCursorCell)
-                        {
-                            m_back.m_foreground[cellIndex] = BACKGROUND;
-                            m_back.m_background[cellIndex] = FOREGROUND;
-                        }
-                        else if (isSecondaryHere && drawCursorCell)
-                        {
-                            m_back.m_foreground[cellIndex] = BACKGROUND;
-                            m_back.m_background[cellIndex] = ACCENT_BLUE;
-                        }
-                        else
-                        {
-                            m_back.m_foreground[cellIndex] = baseFg;
-                            m_back.m_background[cellIndex] = resolvedBg;
-                        }
-
-                        setStyleBit(m_back.m_bold, cellIndex, isBold);
-                        setStyleBit(m_back.m_italic, cellIndex, isItalic);
-                        setStyleBit(m_back.m_underline, cellIndex, isUnderline);
+                        m_back.m_foreground[cellIdx] = BACKGROUND;
+                        m_back.m_background[cellIdx] = FOREGROUND;
                     }
+                    else if(isSecondaryHere && paintCursor)
+                    {
+                        m_back.m_foreground[cellIdx] = BACKGROUND;
+                        m_back.m_background[cellIdx] = ACCENT_BLUE;
+                    }
+                    else
+                    {
+                        m_back.m_foreground[cellIdx] = baseFg;
+                        m_back.m_background[cellIdx] = resolvedBg;
+                    }
+
+                    setCellStyleBit(m_back.m_bold, cellIdx, isBold);
+                    setCellStyleBit(m_back.m_italic, cellIdx, isItalic);
+                    setCellStyleBit(m_back.m_underline, cellIdx, isUnderline);
                 }
 
                 visualColumn += displayWidth;
                 byteOffset = step;
             }
 
-            if (byteOffset == totalBytes && !rowFilled && drawCursor)
+            if(byteOffset == totalBytes && !rowFilled && drawCursor)
             {
                 const bool hasCursorAtEof{
-                    byteOffset == cursorByteOffset || hasSecondaryCursorAt(byteOffset)
+                    byteOffset == m_cursorIndex || hasSecondaryCursorAt(byteOffset)
                 };
-                if (hasCursorAtEof && visualColumn >= usableWidth && (displayRow + 1U < textHeight))
+                if(hasCursorAtEof && visualColumn >= usableWidth && (displayRow + 1U < textHeight))
                 {
                     isContinuation = true;
                     continue;
                 }
-                if (byteOffset == cursorByteOffset)
+
+                if(byteOffset == m_cursorIndex)
                 {
                     renderPhantomCursor(screenRow, visualColumn, false);
                 }
-                else if (hasSecondaryCursorAt(byteOffset))
+                else if(hasSecondaryCursorAt(byteOffset))
                 {
                     renderPhantomCursor(screenRow, visualColumn, true);
                 }
             }
 
-            if (byteOffset >= totalBytes && !isContinuation)
+            if(byteOffset >= totalBytes && !isContinuation)
             {
-                if (rowFilled && hasTrailingNewline && !trailingLineRendered && (displayRow + 1U < textHeight))
+                if(rowFilled && hasTrailingNewline && !trailingLineRendered && (displayRow + 1U < textHeight))
                 {
                     trailingLineRendered = true;
                     continue;
                 }
+
                 break;
             }
         }

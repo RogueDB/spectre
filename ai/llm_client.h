@@ -4,12 +4,19 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "ai/ai_config.h"
+
+#if __has_include(<llama.h>)
+#include <llama.h>
+#define SPECTRE_HAS_LLAMA_HEADER 1
+#else
+#define SPECTRE_HAS_LLAMA_HEADER 0
+#endif
 
 namespace rogue
 {
@@ -32,11 +39,9 @@ namespace rogue
         uint32_t m_completionTokens{ 0U };
     };
 
-    // Returning false from the callback aborts streaming immediately.
-    using LlmTokenCallback = std::function<bool(std::string_view tokenUtf8)>;
+    // Plain C callback pointer (zero std::function overhead; return false to abort stream)
+    using LlmTokenCallbackFn = bool (*)(std::string_view tokenUtf8, void* userData);
 
-    // C-compatible function pointer table binding Spectre directly to static llama.cpp
-    // in production and allowing deterministic mock injection in unit tests.
     struct LlmEngineOps
     {
         void* (*m_create)(const LlmEngineConfig& config, std::string& outError){ nullptr };
@@ -44,26 +49,56 @@ namespace rogue
         LlmGenerateResult (*m_generateStream)(
             void* handle,
             const LlmGenerateRequest& request,
-            const LlmTokenCallback& onToken,
+            LlmTokenCallbackFn onToken,
+            void* userData,
             const std::atomic<bool>* cancelFlag){ nullptr };
         uint32_t (*m_countTokens)(void* handle, std::string_view text) noexcept{ nullptr };
     };
 
-    // --- Free Helpers ---
-    [[nodiscard]] LlmEngineOps makeStaticLlmEngineOps() noexcept;
+    // Pure helpers (zero anonymous functions)
     [[nodiscard]] uint32_t estimateTokenCountFallback(std::string_view text) noexcept;
-
     [[nodiscard]] std::string formatFimPrompt(
         std::string_view prefix,
         std::string_view suffix,
         std::string_view contextHeader = {});
-
     [[nodiscard]] bool endsWithStopSequence(
         std::string_view text,
-        const std::vector<std::string>& stopSequences,
+        std::span<const std::string> stopSequences,
         size_t& outStopLen) noexcept;
 
-    // Direct in-process wrapper around @llama_cpp//:llama_cpp (libllama.a).
+#if SPECTRE_HAS_LLAMA_HEADER
+    void llamaWarnLogCallback(ggml_log_level level, const char* text, void* userData);
+    void initLlamaBackendOnce();
+    void clearCapturedLlamaLog();
+    [[nodiscard]] std::string takeCapturedLlamaLog();
+    [[nodiscard]] std::string formatPromptWithModelTemplate(
+        const llama_model* model,
+        const LlmGenerateRequest& request);
+    [[nodiscard]] std::vector<llama_token> tokenizeLlamaText(
+        const llama_vocab* vocab,
+        std::string_view text,
+        bool addSpecial,
+        bool parseSpecial);
+    void fillLlamaBatchTokens(
+        llama_batch_ext* batch,
+        const llama_token* tokens,
+        int32_t nTokens,
+        llama_pos startPos,
+        bool outputLastLogits) noexcept;
+
+    void* createStaticLlamaEngine(const LlmEngineConfig& config, std::string& outError);
+    void destroyStaticLlamaEngine(void* rawHandle) noexcept;
+    [[nodiscard]] uint32_t countStaticLlamaTokens(void* rawHandle, std::string_view text) noexcept;
+    [[nodiscard]] LlmGenerateResult generateStaticLlamaStream(
+        void* rawHandle,
+        const LlmGenerateRequest& request,
+        LlmTokenCallbackFn onToken,
+        void* userData,
+        const std::atomic<bool>* cancelFlag);
+#endif
+
+    [[nodiscard]] LlmEngineOps makeStaticLlmEngineOps() noexcept;
+
     class LlmClient
     {
     public:
@@ -72,7 +107,6 @@ namespace rogue
 
         LlmClient(const LlmClient&) = delete;
         LlmClient& operator=(const LlmClient&) = delete;
-
         LlmClient(LlmClient&& other) noexcept;
         LlmClient& operator=(LlmClient&& other) noexcept;
 
@@ -87,11 +121,8 @@ namespace rogue
 
         [[nodiscard]] LlmGenerateResult generateStream(
             const LlmGenerateRequest& request,
-            const LlmTokenCallback& onToken,
-            const std::atomic<bool>* cancelFlag = nullptr) const;
-
-        [[nodiscard]] LlmGenerateResult generate(
-            const LlmGenerateRequest& request,
+            LlmTokenCallbackFn onToken = nullptr,
+            void* userData = nullptr,
             const std::atomic<bool>* cancelFlag = nullptr) const;
 
         [[nodiscard]] LlmGenerateResult completeFim(
@@ -103,8 +134,6 @@ namespace rogue
             const std::atomic<bool>* cancelFlag = nullptr) const;
 
     private:
-        void moveFrom(LlmClient& other) noexcept;
-
         LlmEngineOps m_ops{};
         LlmEngineConfig m_config{};
         void* m_handle{ nullptr };

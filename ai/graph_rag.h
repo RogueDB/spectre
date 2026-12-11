@@ -3,125 +3,110 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include <tree_sitter/api.h>
-
 #include "ai/ai_config.h"
-#include "algorithms/metrics.h"
+#include "analysis/metrics.h"
+#include "ast/ast.h"
+#include "indexing/symbol_index.h"
+#include "protocol/types.h"
 
 namespace rogue
 {
     enum class ContextScope : uint8_t
     {
-        None = 0,
-        File,
-        Class,
+        File = 0,
+        ClassOrType,
         Function
     };
 
     struct GraphRagViolation
     {
         ViolationKind m_kind{ ViolationKind::DirectedDiamond };
-        std::string m_functionName{};
         uint32_t m_line{ 0U };
+        std::string m_functionName{};
         std::string m_message{};
-    };
-
-    struct GraphRagFunctionMetrics
-    {
-        std::string m_name{};
-        uint32_t m_startLine{ 0U };
-        uint32_t m_endLine{ 0U };
-        uint32_t m_cyclomaticComplexity{ 0U };
-        uint32_t m_maxCallDepth{ 0U };
-        bool m_infiniteCallDepth{ false };
-        std::vector<std::string> m_callDepthTrace{};
-        uint32_t m_duplicateLineCount{ 0U };
     };
 
     struct GraphRagFileMetrics
     {
         uint32_t m_totalComplexity{ 0U };
         float m_duplicationPercent{ 0.0f };
-        std::vector<GraphRagFunctionMetrics> m_functions{};
+        std::vector<FunctionMetrics> m_functions{};
         std::vector<GraphRagViolation> m_violations{};
     };
 
-    struct GraphRagSymbol
+    struct ResolvedCursorScope
     {
-        std::string m_name{};
-        std::string m_signature{};
-        std::string m_filePath{};
-        uint32_t m_line{ 0U };
+        ContextScope m_scope{ ContextScope::File };
+        std::string m_functionName{};
+        std::string m_enclosingTypeName{};
+        size_t m_fnStartByte{ 0ULL };
+
+        size_t m_fnEndByte{ 0ULL };
+        uint32_t m_fnStartLine{ 0U };
+        uint32_t m_fnEndLine{ 0U };
+        uint32_t m_cursorLine{ 1U };
     };
 
     struct GraphRagRequest
     {
         std::string_view m_source{};
         std::string_view m_filePath{};
+        Language m_language{ Language::None };
         size_t m_cursorOffset{ 0ULL };
-        const TSLanguage* m_tsLanguage{ nullptr };
-        AiContextConfig m_contextConfig{};
+
+        const TSTree* m_tree{ nullptr };
+        const FileSymbols* m_liveFileSymbols{ nullptr };
+        const RepoSymbolIndex* m_symbolIndex{ nullptr };
         const GraphRagFileMetrics* m_fileMetrics{ nullptr };
-        const std::vector<GraphRagSymbol>* m_symbols{ nullptr };
+
+        AiContextConfig m_contextConfig{};
         uint32_t m_maxTokens{ 4096U };
     };
 
     struct GraphRagPacket
     {
-        ContextScope m_scope{ ContextScope::None };
+        ContextScope m_scope{ ContextScope::File };
         std::string m_scopeName{};
-        uint32_t m_cursorLine{ 1U };
-        std::string m_astContext{};
-        std::string m_calleeContext{};
-        std::string m_metricsContext{};
-        std::string m_violationsContext{};
         std::string m_promptBlock{};
         uint32_t m_estimatedTokens{ 0U };
+
         bool m_truncated{ false };
     };
 
-    // --- AST Node Classification Helpers ---
-    [[nodiscard]] bool isAstFunctionNodeKind(std::string_view kind) noexcept;
-    [[nodiscard]] bool isAstClassNodeKind(std::string_view kind) noexcept;
-    [[nodiscard]] bool isAstBodyNodeKind(std::string_view kind) noexcept;
-    [[nodiscard]] bool isAstMemberOrTopLevelDeclKind(std::string_view kind) noexcept;
-    [[nodiscard]] bool isAstCallNodeKind(std::string_view kind) noexcept;
-    [[nodiscard]] bool isAstScopeWrapperKind(std::string_view kind) noexcept;
-
-    // --- Text & AST Extraction Helpers ---
-    [[nodiscard]] uint32_t computeLineNumberAtOffset(std::string_view source, size_t byteOffset) noexcept;
-    [[nodiscard]] std::string_view sliceNodeText(std::string_view source, TSNode node) noexcept;
-    [[nodiscard]] std::string_view trimContextWhitespace(std::string_view sv) noexcept;
-    [[nodiscard]] std::string extractAstNodeName(std::string_view source, TSNode node);
-    [[nodiscard]] std::string extractFunctionSignature(std::string_view source, TSNode funcNode);
-    [[nodiscard]] std::string extractClassOutline(std::string_view source, TSNode classNode);
-    [[nodiscard]] std::string extractFileOutline(std::string_view source, TSNode rootNode);
-    [[nodiscard]] std::vector<std::string> extractDirectCalleeNames(std::string_view source, TSNode funcNode);
-
-    // --- Formatting & Budget Helpers ---
+    // Pure formatting & AST scope resolution leaves (zero anonymous functions)
     [[nodiscard]] std::string_view formatContextScopeLabel(ContextScope scope) noexcept;
     [[nodiscard]] std::string_view formatViolationKindLabel(ViolationKind kind) noexcept;
-    [[nodiscard]] std::string formatCallDepthTrace(
-        const std::vector<std::string>& trace,
-        uint32_t maxDepth,
-        bool infiniteDepth);
-    [[nodiscard]] std::string truncateContextToTokenBudget(
-        std::string_view text,
-        uint32_t maxTokens,
-        bool& outTruncated);
+    [[nodiscard]] uint32_t estimatePromptTokens(std::string_view text) noexcept;
 
-    // Converts Spectre static analysis output into GraphRagFileMetrics for a specific file.
     [[nodiscard]] GraphRagFileMetrics buildGraphRagFileMetrics(
-        const FileAnalysisResult& fileAnalysis,
-        const std::vector<AnalysisViolation>& repoViolations,
-        std::string_view rootDir = {});
+        const FileAnalysisResult& fileResult,
+        std::span<const AnalysisViolation> repoViolations,
+        std::string_view workspaceRoot = ".");
 
-	// --- Entry Point ---
-    [[nodiscard]] GraphRagPacket buildGraphRagContext(const GraphRagRequest& request);
+    [[nodiscard]] ResolvedCursorScope resolveCursorScopeFromTree(
+        const TSTree* tree,
+        std::string_view source,
+        size_t cursorByteOffset);
+
+    [[nodiscard]] const FunctionMetrics* matchExactFunctionMetrics(const ResolvedCursorScope& scope, std::span<const FunctionMetrics> functions) noexcept;
+
+    [[nodiscard]] std::string formatClassDefinitionsOutline(std::string_view className, const FileSymbols& fileSyms);
+
+    [[nodiscard]] std::string formatFileDefinitionsOutline(const FileSymbols& fileSyms);
+
+    [[nodiscard]] std::string formatDirectCalleeSignatures(
+        std::span<const std::string> callees,
+        const FileSymbols* liveSyms,
+        const RepoSymbolIndex* index,
+        size_t maxCallees = 8ULL);
+
+    // Primary GraphRAG packet builder (zero reparsing when m_tree is supplied)
+    [[nodiscard]] GraphRagPacket buildGraphRagContext(const GraphRagRequest& req);
 }
 
 #endif // AI_GRAPH_RAG_H
